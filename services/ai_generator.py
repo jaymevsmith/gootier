@@ -5,10 +5,9 @@ from anthropic import Anthropic
 
 from services.env_config import get_env
 
-DEFAULT_MODEL = "claude-sonnet-4-5"
-# Token Service rate key for DEFAULT_MODEL. Must name the model actually called.
-# NOTE: the rate card (Token Service origin/main) has no key for claude-sonnet-4-5;
-# kept as the plan's constant, to be reconciled with the rate card (see HANDOFF).
+DEFAULT_MODEL = "claude-sonnet-5"
+# Token Service rate key for DEFAULT_MODEL. Must name the model actually called
+# (the rate card has anthropic-sonnet-5, not a 4.5 key); change both together.
 DEFAULT_MODEL_RATE_KEY = "anthropic-sonnet-5"
 
 _SYSTEM_PROMPT = """You are a marketing campaign generator for the Gootier platform.
