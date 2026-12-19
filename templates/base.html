@@ -56,6 +56,9 @@
       <div class="nav-section-label">Account</div>
       <a href="/profile"     class="{% if request.url.path == '/profile' %}active{% endif %}"><i class="fas fa-user"></i> Profile</a>
       <a href="/billing"     class="{% if request.url.path == '/billing' %}active{% endif %}"><i class="fas fa-credit-card"></i> Billing</a>
+      {% if ai_connect_enabled() %}
+      <a href="/connect-ai"><i class="fas fa-robot"></i> Connect your AI</a>
+      {% endif %}
 
       {% if user and user.has_role('admin') %}
       <div class="nav-section-label">Admin</div>
@@ -162,6 +165,11 @@
     <a href="/billing" class="g-more-tile {{ 'active' if p == '/billing' }}">
       <i class="fas fa-credit-card" aria-hidden="true"></i><span>Billing</span>
     </a>
+    {% if ai_connect_enabled() %}
+    <a href="/connect-ai" class="g-more-tile g-more-tile--wide">
+      <i class="fas fa-robot" aria-hidden="true"></i><span>Connect your AI</span>
+    </a>
+    {% endif %}
   </div>
 
   {% if user.is_staff() %}
