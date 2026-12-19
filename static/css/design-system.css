@@ -478,6 +478,8 @@ a:hover { color: var(--g-primary-2); text-decoration: underline; }
 }
 .g-more-tile.active i { color: #667eea; }
 
+.g-more-tile--wide { grid-column: 1 / -1; }
+
 /* Logout — full-width danger row */
 .g-more-tile-danger {
   flex-direction: row; gap: 10px;

@@ -312,6 +312,8 @@ KNOWN_ENV_KEYS = [
     ("GOOTIER_INTERNAL_KEY",      "auth",   True,  False, "Shared secret the Backoffice presents as X-Internal-Key on POST /internal/handoff. Empty = the endpoint fails closed (401 on every call)."),
     ("GOOTIER_MCP_INTERNAL_KEY",  "auth",   True,  False, "Shared secret the Gootier-MCP-Server presents as X-Internal-Key on POST /internal/mcp/*. Empty = every MCP route fails closed (401 on every call)."),
     ("MCP_SERVER_INTERNAL_KEY",   "auth",   True,  False, "Second shared secret, presented by the MCP Server as X-Internal-Key on POST /internal/mcp/*. Empty = not accepted."),
+    ("GOOTIER_MCP_URL",           "integrations", False, False, "Base URL of the Gootier MCP (Connect your AI). Empty = the link is hidden."),
+    ("GOOTIER_HANDOFF_KEY",       "auth",   True,  False, "Shared secret Gootier presents to the Gootier MCP's /internal/handoff. Empty = the link is hidden."),
     ("BACKOFFICE_BILLING_URL",    "billing", False, False, "Backoffice token purchase page, sent as purchase_url to MCP callers linked to the Backoffice."),
 
     ("FAL_API_KEY",            "ai",      True,  False, "fal.ai API key powering image + video generation."),

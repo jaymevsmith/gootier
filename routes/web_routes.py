@@ -2,6 +2,7 @@ import calendar as pycal
 import re
 from datetime import date, datetime, timedelta
 
+import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -11,6 +12,8 @@ from auth import get_current_user_optional
 from database import get_db
 from display import install_filters
 from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
+from services.env_config import get_env
+from services.flash import set_flash
 
 router = APIRouter()
 templates = install_filters(Jinja2Templates(directory="templates"))
@@ -390,3 +393,47 @@ async def calendar_page(
         ics_url=https_ics,
         webcal_url=webcal_ics,
     ))
+
+
+_AI_UNAVAILABLE = "Connecting your AI isn't available right now. Try again shortly."
+
+
+async def _post_handoff(url: str, key: str, body: dict) -> tuple[int, dict]:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0),
+                                 follow_redirects=False) as client:
+        resp = await client.post(url, headers={"X-Internal-Key": key}, json=body)
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    return resp.status_code, data if isinstance(data, dict) else {}
+
+
+@router.get("/connect-ai")
+async def connect_ai(user: User = Depends(get_current_user_optional)):
+    """Hand the signed-in Gootier user to the Gootier MCP's /connect page
+    (spec: Biztek-MCP-Server docs/superpowers/specs/
+    2026-12-19-gootier-tools-in-mcp-server-design.md, Piece 2)."""
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    base = get_env("GOOTIER_MCP_URL", "").strip().rstrip("/")
+    key = get_env("GOOTIER_HANDOFF_KEY", "").strip()
+    back = RedirectResponse(url="/profile", status_code=303)
+    if not base or not key:
+        set_flash(back, "error", _AI_UNAVAILABLE)
+        return back
+    body = {"email": user.email, "name": user.nickname or user.username,
+            "jhome_sub": user.jhome_sub, "email_verified": bool(user.is_verified),
+            "gootier_user_id": user.id}
+    try:
+        status, data = await _post_handoff(f"{base}/internal/handoff", key, body)
+    except httpx.HTTPError:
+        set_flash(back, "error", _AI_UNAVAILABLE)
+        return back
+    consume = data.get("consume_url")
+    if status == 200 and isinstance(consume, str) and consume.startswith(f"{base}/enter?"):
+        return RedirectResponse(url=consume, status_code=303)
+    detail = data.get("detail")
+    message = detail.get("message") if isinstance(detail, dict) else None
+    set_flash(back, "error", message if isinstance(message, str) and message else _AI_UNAVAILABLE)
+    return back

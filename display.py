@@ -42,4 +42,11 @@ def install_filters(templates: Jinja2Templates) -> Jinja2Templates:
     Returns the instance so it can wrap the constructor in one expression.
     """
     templates.env.filters["tokens"] = format_tokens
+
+    def ai_connect_enabled() -> bool:
+        from services.env_config import get_env
+        return bool(get_env("GOOTIER_MCP_URL", "").strip()
+                    and get_env("GOOTIER_HANDOFF_KEY", "").strip())
+
+    templates.env.globals["ai_connect_enabled"] = ai_connect_enabled
     return templates
