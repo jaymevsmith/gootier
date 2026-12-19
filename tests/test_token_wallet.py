@@ -21,6 +21,13 @@ class FakeJTSClient:
             raise self.raise_on_ensure_wallet
         return 999
 
+    def wallet_status(self, external_user_id, email="", customer_ref=None):
+        self.ensure_wallet_calls.append((external_user_id, customer_ref))
+        if self.raise_on_ensure_wallet is not None:
+            raise self.raise_on_ensure_wallet
+        return {"wallet_id": 999, "balance_tokens": self.balance,
+                "balance_display": round(self.balance / 1000)}
+
     def get_balance(self, wallet_id):
         return self.balance
 
@@ -131,24 +138,6 @@ def test_link_wallet_to_customer_caches_the_id_when_there_is_none_yet(db, monkey
     assert user.jts_wallet_id == 999
 
 
-def test_check_sufficient_raises_402_when_estimate_exceeds_balance(db, monkeypatch):
-    fake = FakeJTSClient(balance=1000)
-    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
-    user = _user(db)
-
-    with pytest.raises(HTTPException) as exc_info:
-        token_wallet.check_sufficient(db, user, estimated_tokens=5000)
-    assert exc_info.value.status_code == 402
-
-
-def test_check_sufficient_passes_when_balance_covers_estimate(db, monkeypatch):
-    fake = FakeJTSClient(balance=2_000_000)
-    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
-    user = _user(db)
-
-    token_wallet.check_sufficient(db, user, estimated_tokens=5000)  # should not raise
-
-
 def test_debit_after_success_passes_through_usage_and_request_id(db, monkeypatch):
     fake = FakeJTSClient()
     monkeypatch.setattr(token_wallet, "_client", lambda: fake)
@@ -156,13 +145,14 @@ def test_debit_after_success_passes_through_usage_and_request_id(db, monkeypatch
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-123", units=1,
+        request_id="gootier-mediajob-123", units=1, summary="AI image",
     )
 
     assert result["tokens_charged"] == 8100
     assert fake.debit_calls == [{
         "wallet_id": 999, "model_key": "fal-nano-banana-2",
         "request_id": "gootier-mediajob-123", "units": 1,
+        "service": "Gootier", "summary": "AI image",
     }]
 
 
@@ -176,7 +166,7 @@ def test_debit_after_success_never_raises_on_insufficient_tokens(db, monkeypatch
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-124", units=1,
+        request_id="gootier-mediajob-124", units=1, summary="AI image",
     )
 
     assert result is None
@@ -189,7 +179,7 @@ def test_debit_after_success_never_raises_on_generic_jts_error(db, monkeypatch):
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-125", units=1,
+        request_id="gootier-mediajob-125", units=1, summary="AI image",
     )
 
     assert result is None
@@ -207,6 +197,7 @@ def test_debit_after_success_never_raises_on_non_jts_exception(db, monkeypatch):
     result = token_wallet.debit_after_success(
         db, user, model_key="anthropic-sonnet-5",
         request_id="gootier-aiplan-127", input_tokens=100, output_tokens=200,
+        summary="AI video plan",
     )
 
     assert result is None
@@ -224,7 +215,91 @@ def test_debit_after_success_never_raises_when_ensure_wallet_fails(db, monkeypat
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-126", units=1,
+        request_id="gootier-mediajob-126", units=1, summary="AI image",
     )
 
     assert result is None
+
+
+def test_require_tokens_passes_when_enough(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=500_000))
+    token_wallet.require_tokens(db, _user(db), 100_000, return_to="/ai-builder")
+
+
+def test_require_tokens_402_house_body_on_definite_shortfall(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=120_000))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 500_000, return_to="/ai-builder")
+    assert exc.value.status_code == 402
+    d = exc.value.detail
+    assert d["error"] == "insufficient_tokens"
+    assert d["purchase_url"] == "/billing"
+    assert d["balance_display"] == 120 and d["required_display"] == 500
+    assert d["return_to"] == "/ai-builder"
+    assert d["message"] == "This needs about 500 tokens; you have 120."
+
+
+def test_require_tokens_fails_open_when_token_service_down(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client",
+                        lambda: FakeJTSClient(raise_on_ensure_wallet=JTSError("down")))
+    token_wallet.require_tokens(db, _user(db), 10**12, return_to="/x")  # no raise
+
+
+def test_require_tokens_fails_open_on_transport_error(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client",
+                        lambda: FakeJTSClient(raise_on_ensure_wallet=RuntimeError("dns")))
+    token_wallet.require_tokens(db, _user(db), 10**12, return_to="/x")
+
+
+@pytest.mark.parametrize("bad", ["https://evil.com", "//evil.com", "javascript:x", "", None])
+def test_require_tokens_drops_unsafe_return_to(db, monkeypatch, bad):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=0))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 1000, return_to=bad)
+    assert "return_to" not in exc.value.detail
+
+
+def test_require_tokens_message_is_compact(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=1_500_000))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 20_000_000, return_to="/x")
+    assert exc.value.detail["message"] == "This needs about 20K tokens; you have 1.5K."
+
+
+def test_require_tokens_uses_given_purchase_url(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=0))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 1000, return_to=None,
+                                    purchase_url="https://backoffice.example/billing")
+    assert exc.value.detail["purchase_url"] == "https://backoffice.example/billing"
+
+
+def test_wallet_status_or_none_links_customer_ref(db, monkeypatch):
+    fake = FakeJTSClient()
+    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
+    u = _user(db); u.jhome_sub = "sub-9"; db.commit()
+    token_wallet.wallet_status_or_none(db, u)
+    assert fake.ensure_wallet_calls[-1] == (str(u.id), "sub-9")
+
+
+def test_debit_sends_service_and_summary(db, monkeypatch):
+    fake = FakeJTSClient()
+    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
+    token_wallet.debit_after_success(db, _user(db), "fal-veo-3.1", "gootier-mediajob-1",
+                                     summary="AI video, 8s", units=8)
+    call = fake.debit_calls[-1]
+    assert call["service"] == "Gootier" and call["summary"] == "AI video, 8s"
+    assert call["units"] == 8
+
+
+@pytest.mark.parametrize("bad", [
+    "//evil.com", "https://evil.com", "/\\evil.com", "/\t/evil.com",
+    "/\n/evil.com", "/\r/evil.com", "/\x00x", "/a\x7fb", "javascript:x", "", None,
+])
+def test_safe_return_to_rejects_unsafe(bad):
+    assert token_wallet.safe_return_to(bad) is None
+
+
+@pytest.mark.parametrize("good", ["/", "/projects/42", "/ai-builder?x=1"])
+def test_safe_return_to_keeps_same_site_paths(good):
+    assert token_wallet.safe_return_to(good) == good

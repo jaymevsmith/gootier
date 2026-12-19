@@ -5,9 +5,8 @@ Dripped emails (all keyed by days since signup):
   day 0 (signup): welcome — fired by the signup flow itself, not the drip
   day 1: 'connect a social account' — if connections == 0
   day 3: 'try the AI builder' — if pending+published posts == 0
-  day 7: 'half-way check-in' — light engagement nudge
-  day 12: 'trial ends in 2 days' — if still on trial tier
-  day 14: 'trial ended — pick a plan' — if still on trial tier
+  day 7: 'one-week check-in' — light engagement nudge
+(Gootier is tokens-only: no plans, no trial, nothing is paused.)
 
 Idempotency: each send writes an ActionLog row with
 action = "ONBOARDING_<key>". We skip a step if such a row already exists
@@ -121,40 +120,10 @@ STEPS = [
         "build": lambda u: (
             "You're a week in. Quick check: anything getting in your way?",
             _html_shell(
-                f"Halfway through your trial, {u.nickname or u.username}.",
+                f"One week in, {u.nickname or u.username}.",
                 "<p style='color:#4b5168; line-height:1.55;'>You're a week into Gootier. Hit reply on this email if anything's getting in your way — we read every one.</p>"
-                "<p style='color:#4b5168; line-height:1.55;'>If you haven't tried the <strong>AI-generated images</strong> yet, that's the moment most users say it clicks for them.</p>",
+                "<p style='color:#4b5168; line-height:1.55;'>If you haven't tried the <strong>AI-generated images</strong> yet, that's the moment most users say it clicks for them. Everything in Gootier is open to you; AI features simply draw from your token balance as you use them.</p>",
                 "Generate an image campaign", f"{_app_url()}/ai-builder",
-            ),
-        ),
-    },
-    {
-        "key": "trial_ends_soon",
-        "trigger_day": 12,
-        "subject": "Your Gootier trial ends in 2 days",
-        "applies": lambda db, u: u.tier == "trial",
-        "build": lambda u: (
-            "Heads up: 2 days left on your trial. Pick a plan to keep your scheduled content firing.",
-            _html_shell(
-                "Two days left on your trial.",
-                "<p style='color:#4b5168; line-height:1.55;'>To keep your scheduled posts firing and your connected accounts publishing, lock in a plan before your trial ends.</p>"
-                "<p style='color:#4b5168; line-height:1.55;'>Bronze is $9/mo, Silver $29/mo, Gold $99/mo — pick what fits the volume you're shipping.</p>",
-                "See plans", f"{_app_url()}/billing",
-            ),
-        ),
-    },
-    {
-        "key": "trial_ended",
-        "trigger_day": 14,
-        "subject": "Your trial ended — keep your campaigns going",
-        "applies": lambda db, u: u.tier == "trial",
-        "build": lambda u: (
-            "Your trial just ended. Pick a plan to resume publishing your scheduled content.",
-            _html_shell(
-                "Trial ended — pick a plan to resume.",
-                "<p style='color:#4b5168; line-height:1.55;'>Your trial just ended. Scheduled posts and AI generations are paused until you pick a plan.</p>"
-                "<p style='color:#4b5168; line-height:1.55;'>Everything you've set up — connections, library, scheduled queue — is safe and waiting.</p>",
-                "Pick a plan", f"{_app_url()}/billing",
             ),
         ),
     },
@@ -191,10 +160,10 @@ def _send_one(to_email: str, subject: str, text_body: str, html_body: str) -> bo
 def send_welcome_email(user: User) -> bool:
     """Fire the day-0 welcome separately from the drip — invoked from the
     signup flow so it lands in the user's inbox right after they sign up."""
-    text = "Welcome to Gootier! Your 14-day trial just started. First step: connect a social account."
+    text = "Welcome to Gootier! Your account is ready and tokens are in your balance. Everything is open. First step: connect a social account."
     html = _html_shell(
         f"Welcome to Gootier, {user.nickname or user.username}.",
-        "<p style='color:#4b5168; line-height:1.55;'>Your 14-day trial just started. Here's the fastest path to your first published post:</p>"
+        "<p style='color:#4b5168; line-height:1.55;'>Your account is ready, tokens are already in your balance, and everything is open to you. Here's the fastest path to your first published post:</p>"
         "<ol style='color:#4b5168; line-height:1.7;'>"
         "<li>Connect a social account (one OAuth click — Facebook, Instagram, X, LinkedIn, or TikTok).</li>"
         "<li>Compose a post or let the AI builder draft a full campaign.</li>"

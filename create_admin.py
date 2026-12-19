@@ -31,7 +31,6 @@ def main() -> int:
             email=email,
             hashed_password=hash_password(password),
             role="admin",
-            tier="gold",
             is_active=True,
             is_verified=True,
         )

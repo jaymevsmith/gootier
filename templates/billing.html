@@ -7,8 +7,8 @@
     <div class="eyebrow">Account</div>
     <h1>Billing</h1>
     <p class="lede">
-      Gootier runs on Tokens — buy a bundle below and it's used for image, video,
-      and AI generation across the app.
+      Gootier runs on tokens. Every feature is open; AI, media and email blasts use
+      tokens from your balance.
     </p>
   </div>
 </div>
@@ -16,7 +16,10 @@
 
 {% block content %}
 {% if request.query_params.get('credits_added') %}
-  <div class="alert alert-success">Credits added to your balance.</div>
+  <div class="alert alert-success">
+    Tokens added to your balance.
+    {% if return_to %}<a href="{{ return_to }}">Back to where you were</a>{% endif %}
+  </div>
 {% elif request.query_params.get('credits_cancelled') %}
   <div class="alert alert-secondary">Credit purchase cancelled. No charge was made.</div>
 {% endif %}
@@ -32,7 +35,7 @@
     <script src="{{ token_service_url }}/widget.js" data-app="{{ token_service_app_slug }}"></script>
     <script>
       window.onJhomeTokenBuy = async function (bundleName) {
-        const resp = await TJ.api.post('/api/billing/tokens/checkout', { bundle_name: bundleName });
+        const resp = await TJ.api.post('/api/billing/tokens/checkout', { bundle_name: bundleName, return_to: {{ return_to|tojson if return_to else 'null' }} });
         if (resp && resp.checkout_url) {
           window.location.href = resp.checkout_url;
         }

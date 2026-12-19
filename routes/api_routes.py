@@ -1,4 +1,5 @@
 import logging
+import secrets
 from datetime import datetime
 from typing import List, Optional
 
@@ -19,12 +20,14 @@ from services.media import (
     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
     resolve_model, submit_job,
 )
-from services.quotas import check_and_raise, check_per_call
 from services.social_publish import publish_to_connections
 
 logger = logging.getLogger("gootier.api")
 
 router = APIRouter(prefix="/api")
+
+# Conservative pre-flight for one campaign draft (same as compose_ai_plan).
+CAMPAIGN_ESTIMATE_TOKENS = 40_000
 
 
 # ------------------------------ Schemas ------------------------------ #
@@ -242,8 +245,6 @@ async def create_post(
     if len(owned) != len(payload.connection_ids):
         raise HTTPException(status_code=400, detail="One or more connections invalid")
 
-    check_and_raise(db, user, "posts_per_month")
-
     post = SocialPost(
         user_id=user.id,
         content=payload.content,
@@ -425,8 +426,10 @@ async def create_blast(
     user: User = Depends(require_perm("marketing.email_blast")),
     db: Session = Depends(get_db),
 ):
-    check_and_raise(db, user, "blasts_per_month")
-    check_per_call(db, user, "blast_recipients", len(payload.recipients))
+    from services.blast_billing import check_cap, debit_sent, estimate_tokens_for
+    from services.token_wallet import require_tokens
+    check_cap(db, len(payload.recipients))
+    require_tokens(db, user, estimate_tokens_for(len(payload.recipients)), return_to="/blasts")
 
     blast = EmailBlast(
         user_id=user.id,
@@ -449,6 +452,7 @@ async def create_blast(
         blast.status = ("sent" if failed == 0 and sent > 0
                         else "partial" if sent > 0 else "failed")
         db.commit()
+        debit_sent(db, user, blast_id=blast.id, sent=sent)
 
     log_action(db, user, "CREATE", "EmailBlast", str(blast.id))
     return {"id": blast.id, "status": blast.status}
@@ -462,7 +466,9 @@ async def ai_generate(
     user: User = Depends(require_perm("marketing.ai_generate")),
     db: Session = Depends(get_db),
 ):
-    check_and_raise(db, user, "ai_generations_per_month")
+    from services.token_wallet import require_tokens, debit_after_success
+    from services.ai_generator import DEFAULT_MODEL_RATE_KEY
+    require_tokens(db, user, CAMPAIGN_ESTIMATE_TOKENS, return_to="/ai-builder")
     try:
         result = generate_campaign(
             plan=payload.plan,
@@ -470,10 +476,15 @@ async def ai_generate(
             count=payload.count,
             channels=payload.channels,
         )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"AI generation failed: {e}")
-    log_action(db, user, "AI_GENERATE", "Campaign",
-               detail=f"Generated {len((result or {}).get('items', []))} item(s)")
+    except Exception:
+        logger.exception("ai generate failed for user %s", user.id)
+        raise HTTPException(status_code=502, detail="AI generation failed, please try again.")
+    usage = result.pop("_usage", None) or {}
+    n = len((result or {}).get("items", []))
+    debit_after_success(db, user, DEFAULT_MODEL_RATE_KEY,
+                        f"gootier-aicampaign-{secrets.token_urlsafe(12)}",
+                        summary=f"AI campaign draft, {n} items", **usage)
+    log_action(db, user, "AI_GENERATE", "Campaign", detail=f"Generated {n} item(s)")
     return result
 
 
@@ -504,22 +515,13 @@ async def ai_schedule(
             raise HTTPException(status_code=400, detail="One or more connections invalid")
 
     if needs_email:
-        if not user.perm("marketing.email_blast"):
-            raise HTTPException(
-                status_code=403,
-                detail="Email blasts require a paid plan — upgrade to schedule them.",
-            )
         if not payload.recipients:
             raise HTTPException(status_code=400, detail="Add at least one recipient for email blasts")
-        check_per_call(db, user, "blast_recipients", len(payload.recipients))
+        from services.blast_billing import check_cap
+        check_cap(db, len(payload.recipients))
 
-    # Pre-flight monthly quotas: we'll create N posts and M blasts in one shot.
     new_posts = sum(1 for i in payload.items if i.kind == "social_post")
     new_blasts = sum(1 for i in payload.items if i.kind == "email_blast")
-    if new_posts:
-        check_and_raise(db, user, "posts_per_month", increment=new_posts)
-    if new_blasts:
-        check_and_raise(db, user, "blasts_per_month", increment=new_blasts)
 
     conn_csv = ",".join(str(c.id) for c in owned)
     recipients_block = "\n".join(payload.recipients)
@@ -568,9 +570,12 @@ async def ai_schedule(
         from services.media import billed_video_seconds, estimate_tokens
         video_units = billed_video_seconds(video_model["endpoint"], 5)  # matches _enqueue_media_job's video default
         total_estimated_tokens += estimate_tokens(video_model["key"], units=video_units) * vid_jobs_wanted
+    if new_blasts:
+        from services.blast_billing import estimate_tokens_for
+        total_estimated_tokens += estimate_tokens_for(len(payload.recipients)) * new_blasts
     if total_estimated_tokens > 0:
-        from services.token_wallet import check_sufficient
-        check_sufficient(db, user, total_estimated_tokens)
+        from services.token_wallet import require_tokens
+        require_tokens(db, user, total_estimated_tokens, return_to="/ai-builder")
 
     created_posts = 0
     created_blasts = 0
@@ -659,7 +664,7 @@ async def _enqueue_media_job(db, user, *, kind: str, model: dict, prompt: str,
     from models import MediaJob
     import secrets as _py_secrets
     from services.media import billed_video_seconds, estimate_tokens
-    from services.token_wallet import check_sufficient
+    from services.token_wallet import require_tokens
 
     # Video here always uses build_video_payload's default 5s (no duration
     # is plumbed through the AI-campaign flow yet) — keep the pre-flight
@@ -670,7 +675,7 @@ async def _enqueue_media_job(db, user, *, kind: str, model: dict, prompt: str,
         units = billed_video_seconds(model["endpoint"], duration_seconds)
     else:
         units = 1
-    check_sufficient(db, user, estimate_tokens(model["key"], units=units))
+    require_tokens(db, user, estimate_tokens(model["key"], units=units), return_to="/ai-builder")
 
     webhook_token = _py_secrets.token_urlsafe(24)
     job = MediaJob(

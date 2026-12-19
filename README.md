@@ -1,15 +1,15 @@
 # Gootier
 
-Subscription SaaS for end-user marketers — connect your socials via OAuth, write or AI-generate campaigns, schedule once and let the scheduler do the rest.
+Token-metered SaaS for end-user marketers — connect your socials via OAuth, write or AI-generate campaigns, schedule once and let the scheduler do the rest.
 
 ## What it does
 
 - **One-click social connections** — OAuth-based, no API-key copy/paste. Facebook Pages today; Instagram, X, LinkedIn, and TikTok on the roadmap.
 - **AI campaign builder** — describe your marketing plan and cadence, and the Anthropic-backed generator drafts a ready-to-schedule mix of posts and email blasts.
 - **Compose & schedule** — write posts or email blasts manually, fan them out across every connected channel, and let the background scheduler fire each one on its due time.
-- **Tier-gated quotas** — Trial → Bronze → Silver → Gold, each with monthly post/blast/AI caps and per-blast recipient limits. Enforced at the API layer; usage shown on the dashboard.
-- **Stripe subscriptions** — Checkout, customer portal, webhooks. Tier changes propagate from `customer.subscription.*` events into the user record.
-- **Full admin panel** — users (roles, tiers, active/verified flags), env & keys (runtime config without redeploy), filterable activity log.
+- **Tokens only** — no plans or subscriptions. Every feature is open to every account; AI, media and email blasts draw from the token balance (Token Service). New accounts get the fleet trial grant, no card needed. Out of tokens sends the customer to the purchase page (`402` with `purchase_url` and `return_to`; unknown balance fails open).
+- **Token purchases** — checkout runs through the Token Service; the Stripe webhook here only reports refunds to affiliates.
+- **Full admin panel** — users (roles, active/verified flags), env & keys (runtime config without redeploy), filterable activity log.
 
 ## Tech stack
 
@@ -84,7 +84,6 @@ Locked keys (`SECRET_KEY`, `DATABASE_URL`) can only change via deploy — rotati
 │   ├── social_publish.py       # Facebook Pages publish via Graph API
 │   ├── email_utils.py          # SMTP send for verification, reset, blasts
 │   ├── ai_generator.py         # Anthropic campaign generator with prompt caching
-│   ├── quotas.py               # Tier quota enforcement (check_and_raise, usage_summary)
 │   ├── env_config.py           # Runtime env overrides (DB > os.environ > default)
 │   └── flash.py                # Server-set, JS-consumed toast on next page load
 ├── templates/                  # Jinja2 templates — base.html + auth_base.html + per-page
@@ -98,8 +97,8 @@ Locked keys (`SECRET_KEY`, `DATABASE_URL`) can only change via deploy — rotati
 ### Multi-tenant ownership
 Every marketing record (`social_connections`, `social_posts`, `email_blasts`) carries a `user_id` FK and every query filters by it. There is no cross-user data access path outside the admin panel.
 
-### Tiers, roles, permissions
-Roles (`admin`, `tech`, `strategist`, `marketing`, `client`) and tiers (`trial`, `bronze`, `silver`, `gold`) drive permission and quota matrices stored as JSON in `tier_configs` and `role_configs`. Staff bypass tier checks. Permissions are checked at **both** layers — the API guard and the template gate — never UI-only.
+### Roles, permissions
+Roles (`admin`, `tech`, `strategist`, `marketing`, `client`) drive the permission matrix stored as JSON in `role_configs`. There are no plans or tiers (removed 2026-12-19; the `users.tier` column and `tier_configs` table remain in the DB, unused). Permissions are checked at **both** layers — the API guard and the template gate — never UI-only.
 
 ### TJ.* notification system
 Every error, warning, success, and long-running task feedback flows through the `TJ.*` global namespace in `static/js/tj-notify.js`:

@@ -130,35 +130,6 @@
 </div>
 {% endif %}
 
-<div class="card-x mb-4">
-  <div class="card-x-header">
-    <h6><i class="fas fa-gauge me-2 text-muted"></i>Usage this month
-      <span class="ms-2 hl hl-muted">{{ user.tier|capitalize }} plan</span>
-    </h6>
-    <a href="/billing" class="ms-auto small">Manage plan &rarr;</a>
-  </div>
-  <div class="card-x-body">
-    <div class="row g-4">
-      {% for key, u in usage.items() %}
-      {% set pct = 0 if u.quota == 0 else ((u.used / u.quota) * 100)|int %}
-      {% set bar_color = 'var(--g-success)' if pct < 60 else ('var(--g-warning)' if pct < 90 else 'var(--g-danger)') %}
-      <div class="col-md-3 col-sm-6">
-        <div class="small text-muted text-uppercase" style="letter-spacing:.06em; font-size:.7rem;">{{ u.label }}</div>
-        <div class="d-flex align-items-baseline gap-2 mb-1">
-          <span class="fw-bold" style="font-size:1.3rem;">{{ u.used }}</span>
-          <span class="text-muted small">
-            {% if u.unlimited %}/ &infin;{% else %}/ {{ u.quota }}{% endif %}
-          </span>
-        </div>
-        <div style="height:6px; background:#eef0f6; border-radius:99px; overflow:hidden;">
-          <div style="height:100%; width:{{ pct if not u.unlimited else 100 }}%; background:{{ bar_color if not u.unlimited else 'var(--g-grad)' }}; transition: width .3s ease;"></div>
-        </div>
-      </div>
-      {% endfor %}
-    </div>
-  </div>
-</div>
-
 {% set ready = connections > 0 and (pending_posts + pending_blasts) > 0 %}
 <div class="row g-3">
   <div class="col-lg-7">

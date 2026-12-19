@@ -21,7 +21,6 @@ from database import get_db
 from models import SocialConnection, User, log_action
 from services.env_config import get_env
 from services.flash import set_flash
-from services.quotas import current_usage, get_quota
 
 router = APIRouter(prefix="/oauth")
 
@@ -68,26 +67,6 @@ def _pkce_pair():
         hashlib.sha256(verifier.encode()).digest()
     ).rstrip(b"=").decode()
     return verifier, challenge
-
-
-# --------------------------------------------------------------------------- #
-# Connection-quota guard (shared by every platform's callback)
-# --------------------------------------------------------------------------- #
-
-def _check_connection_quota(db: Session, user: User, new_count: int) -> None:
-    if user.is_staff() or new_count <= 0:
-        return
-    cap = get_quota(db, user.tier, "social_connections")
-    if cap is None:
-        return
-    used = current_usage(db, user, "social_connections")
-    if used + new_count > cap:
-        raise HTTPException(
-            status_code=403,
-            detail=(f"Your {user.tier} plan allows {cap} connected account(s); "
-                    f"you already have {used} and tried to add {new_count} more. "
-                    f"Upgrade your plan or disconnect an account first."),
-        )
 
 
 # --------------------------------------------------------------------------- #
@@ -196,7 +175,6 @@ async def facebook_callback(
     }
     new_fb_count = sum(1 for p in pages if p.get("id") not in existing_fb)
     new_ig_count = sum(1 for t in ig_targets if t["ig_id"] not in existing_ig)
-    _check_connection_quota(db, user, new_fb_count + new_ig_count)
 
     for page in pages:
         page_id = page.get("id")
@@ -316,7 +294,6 @@ async def linkedin_callback(
         sub = me.get("sub") or "unknown"
         display = me.get("name") or me.get("email") or sub
 
-    _check_connection_quota(db, user, 1)
     existing = db.query(SocialConnection).filter(
         SocialConnection.user_id == user.id,
         SocialConnection.platform == "linkedin",
@@ -423,7 +400,6 @@ async def youtube_callback(
         if not items:
             raise HTTPException(status_code=400, detail="No YouTube channel found on this account")
 
-    _check_connection_quota(db, user, len(items))
 
     from datetime import timedelta
     expires_at = datetime.utcnow() + timedelta(seconds=expires_in - 60)
@@ -560,7 +536,6 @@ async def tiktok_callback(
         me = ((me_resp.json() or {}).get("data") or {}).get("user", {}) if me_resp.status_code < 400 else {}
         display = me.get("display_name") or open_id
 
-    _check_connection_quota(db, user, 1)
     existing = db.query(SocialConnection).filter(
         SocialConnection.user_id == user.id,
         SocialConnection.platform == "tiktok",

@@ -111,3 +111,12 @@ def test_debit_raises_jts_error_on_402_with_non_json_body():
     with pytest.raises(JTSError):
         _client(handler).debit(wallet_id=42, model_key="fal-nano-banana-2",
                                 request_id="gootier-mediajob-9", units=1)
+
+
+def test_wallet_status_returns_id_and_balances():
+    def handler(request):
+        assert request.url.path == "/wallets"
+        return httpx.Response(200, json={"wallet_id": 7, "balance_tokens": 250_000,
+                                          "balance_display": 250})
+    assert _client(handler).wallet_status("1", "a@b.c", customer_ref="sub") == {
+        "wallet_id": 7, "balance_tokens": 250_000, "balance_display": 250}

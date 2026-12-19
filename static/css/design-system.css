@@ -1109,3 +1109,46 @@ body[data-theme="light"] .g-more-tile-danger i { color: #dc2626; }
 .alert-warning { background: var(--g-tint-warning); color: #7a4a06; border-color: rgba(245,158,11,.25); }
 .alert-success { background: var(--g-tint-success); color: #0f6c4e; border-color: rgba(16,185,129,.22); }
 .alert-secondary { background: #eef0f6; color: var(--g-text-2); border-color: var(--g-border-soft); }
+
+/* ── Token badge (fleet standard: Site Agent pill) ──────────────
+   Geometry, states and markup are the fleet spec; only the accent is
+   Gootier's own (--g-primary). Gootier has no top bar, so the pill sits in the
+   top padding band of the page instead of at 4.2rem, and clears the iOS
+   status area. z-index sits above content and below the mobile tab bar (1060)
+   and its drawer (1070).
+   Text colour is a darker/lighter mix of the accent, not --g-primary itself:
+   measured against the pill's own ground (accent @12% over the page),
+   --g-primary gives 3.54:1 on light and 6.78:1 on Aurora, under the ~7:1
+   target. Mixes below measure 7.75:1 (light, #f5f6fa; 8.32:1 on white) and
+   10.15:1 (Aurora). Amber/red are the shared fleet hues on Aurora (9.88:1,
+   6.46:1); on light they are only 1.40:1 and 2.15:1, so light gets darker
+   inks of the same hues (6.93:1 amber, 6.03:1 red, both on #f5f6fa). */
+:root { --tok-badge-ink: color-mix(in srgb, var(--g-primary) 45%, var(--g-text)); }
+body[data-theme="aurora"] { --tok-badge-ink: color-mix(in srgb, var(--g-primary) 60%, #fff); }
+
+.tok-badge {
+  position: fixed; top: calc(.75rem + env(safe-area-inset-top, 0px)); right: 1rem; z-index: 150;
+  display: inline-flex; align-items: center; gap: 0.4rem;
+  padding: 0.4rem 0.85rem; border-radius: 999px;
+  font-size: 0.85rem; font-weight: 700; white-space: nowrap;
+  text-decoration: none; cursor: pointer; transition: transform .15s ease;
+  background: color-mix(in srgb, var(--g-primary) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--g-primary) 35%, transparent);
+  color: var(--tok-badge-ink);
+}
+.tok-badge:hover { color: var(--tok-badge-ink); text-decoration: none; }
+.tok-badge:focus-visible { outline: 2px solid var(--g-primary); outline-offset: 2px; }
+.tok-badge .tok-badge-icon { font-size: 0.95rem; }
+.tok-badge[data-state="low"] {
+  background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.4); color: #fbbf24;
+}
+.tok-badge[data-state="zero"] {
+  background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.4); color: #f87171;
+}
+body[data-theme="light"] .tok-badge[data-state="low"]  { color: #7a3f04; }
+body[data-theme="light"] .tok-badge[data-state="zero"] { color: #a11d14; }
+.tok-badge.tok-badge-pulse { transform: scale(1.06); }
+@media (prefers-reduced-motion: reduce) {
+  .tok-badge { transition: none; }
+  .tok-badge.tok-badge-pulse { transform: none; }
+}

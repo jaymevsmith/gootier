@@ -9,7 +9,7 @@ from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import RoleConfig, TierConfig, User
+from models import RoleConfig, User
 
 SECRET_KEY = os.getenv("SECRET_KEY", "CHANGE_ME_DEV_ONLY")
 ALGORITHM = "HS256"
@@ -96,9 +96,6 @@ def _decode_user_id(token: str) -> Optional[int]:
 
 def _load_permissions(db: Session, user: User) -> None:
     perms: dict = {}
-    tier_cfg = db.query(TierConfig).filter(TierConfig.tier == user.tier).first()
-    if tier_cfg:
-        perms.update(tier_cfg.perms_dict())
     for role in (user.role or "").split(","):
         role = role.strip()
         if not role:
@@ -153,10 +150,3 @@ def require_perm(key: str):
             raise HTTPException(status_code=403, detail=f"Requires permission: {key}")
         return user
     return _checker
-
-
-def get_quota(db: Session, tier: str, key: str) -> int:
-    cfg = db.query(TierConfig).filter(TierConfig.tier == tier).first()
-    if not cfg:
-        return 0
-    return int(cfg.quotas_dict().get(key, 0))

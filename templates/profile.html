@@ -22,7 +22,6 @@
         <h5 class="mb-0">{{ user.nickname or user.username }}</h5>
         <div class="small-meta">@{{ user.username }}</div>
         <div class="mt-3">
-          <span class="hl hl-indigo">{{ user.tier|capitalize }} plan</span>
           {% if user.is_staff() %}<span class="hl hl-purple ms-1">Staff</span>{% endif %}
         </div>
       </div>
@@ -44,14 +43,13 @@
 
     <div class="card-x mt-3">
       <div class="card-x-header">
-        <h6><i class="fas fa-credit-card me-2 text-muted"></i>Plan</h6>
+        <h6><i class="fas fa-credit-card me-2 text-muted"></i>Tokens</h6>
       </div>
       <div class="card-x-body">
         <p class="text-muted small mb-3">
-          You're currently on the <strong>{{ user.tier|capitalize }}</strong> plan.
-          {% if user.subscribed_until %}Renews {{ user.subscribed_until.strftime('%b %d, %Y') }}.{% endif %}
+          Every feature is open. AI, media and email blasts use tokens from your balance.
         </p>
-        <a href="/billing" class="btn btn-soft w-100">Manage billing &rarr;</a>
+        <a href="/billing" class="btn btn-soft w-100">View tokens &rarr;</a>
       </div>
     </div>
   </div>

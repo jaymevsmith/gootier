@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from auth import _load_permissions, hash_password
+from auth import hash_password
 from database import get_db
 from models import EmailBlast, HandoffToken, SocialConnection, SocialPost, User, log_action
 from routes.oauth_routes import _unique_username_from_email
@@ -26,7 +26,6 @@ from services.ai_generator import generate_campaign
 from services.env_config import get_env
 from services.email_utils import send_blast_email
 from services.handoff import generate_token, hash_token, default_expiry
-from services.quotas import check_and_raise, check_per_call
 from services.social_publish import publish_to_connections
 from services import token_wallet
 
@@ -61,11 +60,22 @@ def require_internal_key(x_internal_key: str = Header(default="")) -> None:
 
 
 def require_mcp_internal_key(x_internal_key: str = Header(default="")) -> None:
-    expected = get_env("GOOTIER_MCP_INTERNAL_KEY", "")
-    if not expected or not secrets.compare_digest(
-        x_internal_key.encode("utf-8"), expected.encode("utf-8")
-    ):
-        raise HTTPException(status_code=401, detail="invalid internal key")
+    given = x_internal_key.encode("utf-8")
+    for name in ("GOOTIER_MCP_INTERNAL_KEY", "MCP_SERVER_INTERNAL_KEY"):
+        expected = get_env(name, "")
+        if expected and secrets.compare_digest(given, expected.encode("utf-8")):
+            return
+    raise HTTPException(status_code=401, detail="invalid internal key")
+
+
+def _mcp_purchase_url(user: User) -> str:
+    """Where a 402 sends the MCP caller: the Backoffice token page for a
+    Backoffice-linked account, otherwise Gootier's own billing page."""
+    if user.jhome_sub:
+        bo = get_env("BACKOFFICE_BILLING_URL", "")
+        if bo:
+            return bo
+    return get_env("APP_URL", "").rstrip("/") + "/billing"
 
 
 def _create_user(db: Session, email: str, jhome_sub: str | None, name: str | None) -> User:
@@ -79,7 +89,6 @@ def _create_user(db: Session, email: str, jhome_sub: str | None, name: str | Non
             email=email,
             hashed_password=hash_password(secrets.token_urlsafe(32)),
             role="client",
-            tier="trial",
             is_active=True,
             is_verified=True,
             nickname=name or username,
@@ -111,17 +120,11 @@ def resolve_or_create_gootier_user(
 
     `email` must already be normalized (.strip().lower()) by the caller.
 
-    `link_wallet` defaults True to preserve handoff()'s existing behavior
-    unchanged. The MCP facade design spec is explicit that NONE of the 5
-    /internal/mcp/* routes should link the Jhome Token Service wallet --
-    nothing in that slice bills tokens, so wiring it in would be speculative
-    scope with nothing to exercise it (see
-    docs/superpowers/specs/2026-09-15-gootier-mcp-facade-design.md). Found
-    during the Part A whole-branch review: this shared helper inherited
-    handoff()'s unconditional wallet-link, which silently contradicted that
-    stated intent for every one of the 5 routes, not just ensure-account --
-    a class of bug a per-route diff review can't see. _resolve_mcp_identity
-    passes link_wallet=False explicitly.
+    `link_wallet` defaults True to preserve handoff()'s existing behavior.
+    _resolve_mcp_identity passes link_wallet=False: the free MCP routes make
+    no wallet call at all, and the billed ones (draft-campaign,
+    schedule-email-blast) link the shared wallet through require_tokens'
+    wallet_status call (customer_ref=jhome_sub), so no extra round trip.
     """
     matches = db.query(User).filter(func.lower(User.email) == email).order_by(User.id).all()
     if len(matches) > 1:
@@ -195,22 +198,11 @@ def _resolve_mcp_identity(db: Session, req: "_McpIdentityRequest") -> User:
     # See Task 1's note: resolve_or_create_gootier_user does NOT commit a
     # jhome_sub binding itself. By the time this call returns successfully,
     # every identity-related refusal has already passed -- a route-level
-    # permission or quota refusal AFTER this point is orthogonal to identity
+    # refusal AFTER this point is orthogonal to identity
     # and must not roll the binding back. So this is the right place to
     # commit it, once, for all 5 routes.
     db.commit()
-    _load_permissions(db, user)
     return user
-
-
-def _raise_quota_error(exc: HTTPException, code: str) -> None:
-    """Re-raise a plain-string-detail HTTPException from services/quotas.py
-    as this router's own structured shape, preserving the original
-    human-readable string as `message` so customer-facing copy can still
-    reflect Gootier's real limits without the MCP tool layer string-matching
-    UI prose."""
-    raise HTTPException(status_code=exc.status_code,
-                        detail={"error": code, "message": exc.detail}) from exc
 
 
 class EnsureAccountRequest(_McpIdentityRequest):
@@ -222,7 +214,7 @@ def mcp_ensure_account(req: EnsureAccountRequest, response: Response,
                        db: Session = Depends(get_db)) -> dict:
     response.headers["Cache-Control"] = "no-store"
     user = _resolve_mcp_identity(db, req)
-    return {"user_id": user.id, "tier": user.tier}
+    return {"user_id": user.id}
 
 
 class SocialConnectionsRequest(_McpIdentityRequest):
@@ -279,15 +271,6 @@ async def mcp_schedule_post(req: SchedulePostRequest, response: Response,
                             detail={"error": "invalid_connections",
                                     "message": "One or more connections invalid"})
 
-    if not user.perm("marketing.social_post"):
-        raise HTTPException(status_code=403,
-                            detail={"error": "plan_upgrade_required",
-                                    "message": "Requires permission: marketing.social_post"})
-    try:
-        check_and_raise(db, user, "posts_per_month")
-    except HTTPException as exc:
-        _raise_quota_error(exc, "posts_quota_exceeded")
-
     post = SocialPost(
         user_id=user.id,
         content=req.content,
@@ -334,9 +317,8 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
 
     if not req.recipients:
         # Same reasoning as schedule-post's empty-connection_ids guard: an
-        # empty list still passes both quota checks (0 never exceeds a cap)
-        # and would create a junk EmailBlast row while consuming a
-        # blasts_per_month unit for zero actual communication. Found during
+        # empty list still passes the recipient cap (0 never exceeds it)
+        # and would create a junk EmailBlast row for zero actual communication. Found during
         # the Part A whole-branch review re-examining the per-task
         # conclusion that the status ternary "fails safe" -- it does avoid a
         # false SUCCESS, but not wasted quota or a junk row, which is the
@@ -345,18 +327,10 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
                             detail={"error": "invalid_recipients",
                                     "message": "recipients must not be empty"})
 
-    if not user.perm("marketing.email_blast"):
-        raise HTTPException(status_code=403,
-                            detail={"error": "plan_upgrade_required",
-                                    "message": "Requires permission: marketing.email_blast"})
-    try:
-        check_and_raise(db, user, "blasts_per_month")
-    except HTTPException as exc:
-        _raise_quota_error(exc, "blasts_quota_exceeded")
-    try:
-        check_per_call(db, user, "blast_recipients", len(req.recipients))
-    except HTTPException as exc:
-        _raise_quota_error(exc, "recipient_cap_exceeded")
+    from services.blast_billing import check_cap, debit_sent, estimate_tokens_for
+    check_cap(db, len(req.recipients))
+    token_wallet.require_tokens(db, user, estimate_tokens_for(len(req.recipients)),
+                                return_to=None, purchase_url=_mcp_purchase_url(user))
 
     blast = EmailBlast(
         user_id=user.id,
@@ -378,6 +352,7 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
         blast.status = ("sent" if failed == 0 and sent > 0
                         else "partial" if sent > 0 else "failed")
         db.commit()
+        debit_sent(db, user, blast_id=blast.id, sent=sent)
 
     log_action(db, user, "CREATE", "EmailBlast", str(blast.id), detail="via MCP")
     return {"id": blast.id, "status": blast.status}
@@ -396,14 +371,9 @@ def mcp_draft_campaign(req: DraftCampaignRequest, response: Response,
     response.headers["Cache-Control"] = "no-store"
     user = _resolve_mcp_identity(db, req)
 
-    if not user.perm("marketing.ai_generate"):
-        raise HTTPException(status_code=403,
-                            detail={"error": "plan_upgrade_required",
-                                    "message": "Requires permission: marketing.ai_generate"})
-    try:
-        check_and_raise(db, user, "ai_generations_per_month")
-    except HTTPException as exc:
-        _raise_quota_error(exc, "ai_generations_quota_exceeded")
+    from services.ai_generator import DEFAULT_MODEL_RATE_KEY
+    token_wallet.require_tokens(db, user, 40_000, return_to=None,
+                                purchase_url=_mcp_purchase_url(user))
 
     try:
         result = generate_campaign(plan=req.plan, schedule=req.schedule,
@@ -420,8 +390,14 @@ def mcp_draft_campaign(req: DraftCampaignRequest, response: Response,
                             detail={"error": "ai_generation_failed",
                                     "message": "AI generation failed, please try again."})
 
+    usage = result.pop("_usage", None) or {}
+    n = len((result or {}).get("items", []))
+    token_wallet.debit_after_success(
+        db, user, DEFAULT_MODEL_RATE_KEY,
+        f"gootier-aicampaign-{secrets.token_urlsafe(12)}",
+        summary=f"AI campaign draft, {n} items", **usage)
     log_action(db, user, "AI_GENERATE", "Campaign",
-              detail=f"Generated {len((result or {}).get('items', []))} item(s) via MCP")
+              detail=f"Generated {n} item(s) via MCP")
     return result
 
 

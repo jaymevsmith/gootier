@@ -11,7 +11,6 @@ from auth import get_current_user_optional
 from database import get_db
 from display import install_filters
 from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
-from services.quotas import usage_summary
 
 router = APIRouter()
 templates = install_filters(Jinja2Templates(directory="templates"))
@@ -108,7 +107,6 @@ async def dashboard(
     ).count()
     from datetime import timedelta
     from services.analytics import summarise_metrics
-    usage = usage_summary(db, user)
     media_in_flight = db.query(MediaJob).filter(
         MediaJob.user_id == user.id,
         MediaJob.status.in_(("queued", "running")),
@@ -126,15 +124,14 @@ async def dashboard(
         MediaJob.status == "done",
         MediaJob.result_url != None,  # noqa: E711
     ).order_by(MediaJob.completed_at.desc().nullslast()).limit(8).all()
-    from services.token_wallet import balance_tokens_or_none
+    from services.token_wallet import balance_tokens_or_none, to_display
     raw_balance = balance_tokens_or_none(db, user)
-    credit_balance = None if raw_balance is None else raw_balance // 1000
+    credit_balance = None if raw_balance is None else to_display(raw_balance)
     return templates.TemplateResponse(request, "dashboard.html", _ctx(
         user,
         connections=connections,
         pending_posts=pending_posts,
         pending_blasts=pending_blasts,
-        usage=usage,
         media_in_flight=media_in_flight,
         recent_media=recent_media,
         credit_balance=credit_balance,
@@ -243,7 +240,7 @@ async def studio_page(
         return RedirectResponse(url="/login", status_code=303)
     from models import MediaJob
     from services.media import tts_catalog
-    from services.token_wallet import balance_tokens_or_none
+    from services.token_wallet import balance_tokens_or_none, to_display
     clips = db.query(MediaJob).filter(
         MediaJob.user_id == user.id,
         MediaJob.kind == "video",
@@ -256,7 +253,7 @@ async def studio_page(
     raw_balance = balance_tokens_or_none(db, user)
     return templates.TemplateResponse(request, "studio.html", _ctx(
         user, clips=clips,
-        credit_balance=None if raw_balance is None else raw_balance // 1000,
+        credit_balance=None if raw_balance is None else to_display(raw_balance),
         tts_voices=tts_voices,
     ))
 

@@ -35,6 +35,8 @@ class User(Base):
     email = Column(String, unique=True, nullable=False, index=True)
     hashed_password = Column(String, nullable=False)
     role = Column(String, default="client", nullable=False)
+    # Unused since 2026-12-19 (tokens only). Kept so inserts satisfy the existing
+    # NOT NULL column; drop in a later cleanup.
     tier = Column(String, default="trial", nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     is_verified = Column(Boolean, default=False, nullable=False)
@@ -72,56 +74,10 @@ class User(Base):
     def is_marketing(self) -> bool:
         return self.has_role("marketing")
 
-    @property
-    def tier_level(self) -> int:
-        return {"trial": 0, "bronze": 1, "silver": 2, "gold": 3}.get(self.tier, 0)
-
     def perm(self, key: str) -> bool:
         if self.is_staff():
             return True
         return bool(self.permissions.get(key, False))
-
-
-class TierConfig(Base):
-    __tablename__ = "tier_configs"
-
-    id = Column(Integer, primary_key=True)
-    tier = Column(String, unique=True, nullable=False)
-    perms_json = Column(Text, default="{}", nullable=False)
-    quotas_json = Column(Text, default="{}", nullable=False)
-
-    # Billing-page display fields (Admin → Plans).  Adding columns here
-    # instead of a new table keeps tier metadata in one row per tier and
-    # lets the existing permissions/quotas editor + the new plans editor
-    # share a join-free read path.
-    display_name = Column(String, nullable=True)            # "Bronze"
-    blurb = Column(String, nullable=True)                   # "For solo brands getting started."
-    monthly_price_cents = Column(Integer, nullable=True)    # 900 for $9.00 (display only — Stripe is source of truth)
-    stripe_price_id = Column(String, nullable=True)         # "price_..."
-    yearly_stripe_price_id = Column(String, nullable=True)  # "price_..." (yearly interval; display = monthly_price_cents * 10)
-    features_json = Column(Text, default="[]", nullable=False)  # JSON array of bullet strings
-    monthly_credit_grant = Column(Integer, default=0, nullable=False)
-    sort_order = Column(Integer, default=0, nullable=False)
-    is_active = Column(Boolean, default=True, nullable=False)
-
-    def perms_dict(self) -> dict:
-        try:
-            return json.loads(self.perms_json or "{}")
-        except json.JSONDecodeError:
-            return {}
-
-    def quotas_dict(self) -> dict:
-        try:
-            return json.loads(self.quotas_json or "{}")
-        except json.JSONDecodeError:
-            return {}
-
-    def features_list(self) -> list:
-        try:
-            data = json.loads(self.features_json or "[]")
-            return data if isinstance(data, list) else []
-        except json.JSONDecodeError:
-            return []
 
 
 class RoleConfig(Base):
@@ -314,48 +270,6 @@ class HandoffToken(Base):
 # Idempotent migrations + seeds (run on every startup)
 # --------------------------------------------------------------------------- #
 
-_DEFAULT_TIER_PERMS = {
-    "trial": {
-        "marketing.view": True,
-        "marketing.social_connect": True,
-        "marketing.social_post": True,
-        "marketing.email_blast": False,
-        "marketing.ai_generate": True,
-    },
-    "bronze": {
-        "marketing.view": True,
-        "marketing.social_connect": True,
-        "marketing.social_post": True,
-        "marketing.email_blast": True,
-        "marketing.ai_generate": True,
-    },
-    "silver": {
-        "marketing.view": True,
-        "marketing.social_connect": True,
-        "marketing.social_post": True,
-        "marketing.email_blast": True,
-        "marketing.ai_generate": True,
-    },
-    "gold": {
-        "marketing.view": True,
-        "marketing.social_connect": True,
-        "marketing.social_post": True,
-        "marketing.email_blast": True,
-        "marketing.ai_generate": True,
-    },
-}
-
-_DEFAULT_TIER_QUOTAS = {
-    "trial":  {"social_connections": 1, "posts_per_month": 10,  "blasts_per_month": 0,  "blast_recipients": 0,    "ai_generations_per_month": 5},
-    "bronze": {"social_connections": 3, "posts_per_month": 60,  "blasts_per_month": 4,  "blast_recipients": 500,  "ai_generations_per_month": 30},
-    "silver": {"social_connections": 6, "posts_per_month": 200, "blasts_per_month": 12, "blast_recipients": 2500, "ai_generations_per_month": 100},
-    "gold":   {"social_connections": 20, "posts_per_month": 1000, "blasts_per_month": 50, "blast_recipients": 25000, "ai_generations_per_month": 1000},
-}
-
-_FORCE_OVERWRITE_KEYS = set()
-
-
-# (key, group, is_secret, is_locked, description)
 KNOWN_ENV_KEYS = [
     ("APP_URL",                "core",    False, False, "Public base URL for OAuth callbacks and email links. No trailing slash."),
     ("ALLOWED_ORIGINS",        "core",    False, False, "Comma-separated CORS origins."),
@@ -374,9 +288,7 @@ KNOWN_ENV_KEYS = [
     ("STRIPE_SECRET_KEY",      "billing", True,  False, "Stripe API secret key (server-side)."),
     ("STRIPE_PUBLISHABLE_KEY", "billing", False, False, "Stripe publishable key (safe for client-side)."),
     ("STRIPE_WEBHOOK_SECRET",  "billing", True,  False, "Stripe webhook signing secret for /webhooks/stripe."),
-    ("STRIPE_PRICE_BRONZE",    "billing", False, False, "Stripe Price ID for the Bronze tier."),
-    ("STRIPE_PRICE_SILVER",    "billing", False, False, "Stripe Price ID for the Silver tier."),
-    ("STRIPE_PRICE_GOLD",      "billing", False, False, "Stripe Price ID for the Gold tier."),
+    ("MAX_BLAST_RECIPIENTS",  "billing", False, False, "Safety ceiling on recipients in one email blast. Same for everyone; not a plan limit."),
 
     ("META_APP_ID",            "social",  False, False, "Facebook/Meta developer app ID (used for Facebook + Instagram OAuth)."),
     ("META_APP_SECRET",        "social",  True,  False, "Facebook/Meta developer app secret."),
@@ -399,6 +311,8 @@ KNOWN_ENV_KEYS = [
     ("GOOGLE_AUTH_REDIRECT",      "auth",   False, False, "Sign in with Google redirect URI, e.g. https://yourhost/oauth/google/callback. Must be registered in Google Cloud Console alongside the YouTube redirect."),
     ("GOOTIER_INTERNAL_KEY",      "auth",   True,  False, "Shared secret the Backoffice presents as X-Internal-Key on POST /internal/handoff. Empty = the endpoint fails closed (401 on every call)."),
     ("GOOTIER_MCP_INTERNAL_KEY",  "auth",   True,  False, "Shared secret the Gootier-MCP-Server presents as X-Internal-Key on POST /internal/mcp/*. Empty = every MCP route fails closed (401 on every call)."),
+    ("MCP_SERVER_INTERNAL_KEY",   "auth",   True,  False, "Second shared secret, presented by the MCP Server as X-Internal-Key on POST /internal/mcp/*. Empty = not accepted."),
+    ("BACKOFFICE_BILLING_URL",    "billing", False, False, "Backoffice token purchase page, sent as purchase_url to MCP callers linked to the Backoffice."),
 
     ("FAL_API_KEY",            "ai",      True,  False, "fal.ai API key powering image + video generation."),
 ]
@@ -442,19 +356,6 @@ def _upgrade_social_connections(conn):
     _safe_add_column(conn, "social_connections", "refresh_token", "TEXT")
 
 
-def _upgrade_tier_configs(conn):
-    """Add display fields to tier_configs without dropping perms/quotas data."""
-    _safe_add_column(conn, "tier_configs", "display_name",         "VARCHAR")
-    _safe_add_column(conn, "tier_configs", "blurb",                "VARCHAR")
-    _safe_add_column(conn, "tier_configs", "monthly_price_cents",  "INTEGER")
-    _safe_add_column(conn, "tier_configs", "stripe_price_id",      "VARCHAR")
-    _safe_add_column(conn, "tier_configs", "yearly_stripe_price_id", "VARCHAR")
-    _safe_add_column(conn, "tier_configs", "features_json",        "TEXT")
-    _safe_add_column(conn, "tier_configs", "monthly_credit_grant", "INTEGER")
-    _safe_add_column(conn, "tier_configs", "sort_order",           "INTEGER")
-    _safe_add_column(conn, "tier_configs", "is_active",            "BOOLEAN")
-
-
 def _upgrade_media(conn):
     _safe_add_column(conn, "social_posts", "video_url",            "VARCHAR")
     _safe_add_column(conn, "social_posts", "image_job_id",         "INTEGER")
@@ -463,83 +364,6 @@ def _upgrade_media(conn):
     _safe_add_column(conn, "media_jobs",   "compose_meta_json",    "TEXT")
     _safe_add_column(conn, "social_posts", "analytics_json",       "TEXT")
     _safe_add_column(conn, "social_posts", "analytics_fetched_at", "TIMESTAMP")
-
-
-_DEFAULT_TIER_DISPLAY = {
-    # tier_key: (display_name, blurb, monthly_price_cents, monthly_credit_grant, sort_order, features)
-    "trial":  ("Trial", "Free 14-day trial.", 0, 100, 0,
-               ["1 social account", "10 posts", "1 email blast", "5 AI generations", "Community support"]),
-    "bronze": ("Bronze", "For solo brands getting started.", 900, 500, 10,
-               ["3 social accounts", "60 posts/month", "4 email blasts/month",
-                "30 AI generations/month", "Email support"]),
-    "silver": ("Silver", "For growing teams shipping weekly.", 2900, 2000, 20,
-               ["6 social accounts", "200 posts/month", "12 email blasts/month",
-                "100 AI generations/month", "Priority support"]),
-    "gold":   ("Gold", "For agencies running many brands.", 9900, 50000, 30,
-               ["20 social accounts", "1000 posts/month", "50 email blasts/month",
-                "1000 AI generations/month", "Dedicated support"]),
-}
-
-
-def _seed_tier_configs(db) -> None:
-    """Idempotent seed for the four built-in tiers.  Populates permissions,
-    quotas, and the billing-page display fields without clobbering admin edits.
-
-    Reseed rules:
-      - perms / quotas: merge into existing row, force-overwriting only the
-        keys in _FORCE_OVERWRITE_KEYS (so admins can tweak everything else)
-      - display fields: filled in *only* when blank, so once an admin edits
-        the display copy on /admin/plans we never overwrite their changes
-    """
-    from sqlalchemy.exc import IntegrityError
-    for tier, perms in _DEFAULT_TIER_PERMS.items():
-        quotas = _DEFAULT_TIER_QUOTAS[tier]
-        display = _DEFAULT_TIER_DISPLAY.get(tier, (tier.title(), "", 0, 0, 0, []))
-        d_name, d_blurb, d_price, d_grant, d_sort, d_features = display
-        try:
-            existing = db.query(TierConfig).filter(TierConfig.tier == tier).first()
-            if existing is None:
-                db.add(TierConfig(
-                    tier=tier,
-                    perms_json=json.dumps(perms),
-                    quotas_json=json.dumps(quotas),
-                    display_name=d_name,
-                    blurb=d_blurb,
-                    monthly_price_cents=d_price,
-                    monthly_credit_grant=d_grant,
-                    features_json=json.dumps(d_features),
-                    sort_order=d_sort,
-                    is_active=True,
-                ))
-            else:
-                current = existing.perms_dict()
-                for key in _FORCE_OVERWRITE_KEYS:
-                    if key in perms:
-                        current[key] = perms[key]
-                for key, value in perms.items():
-                    current.setdefault(key, value)
-                existing.perms_json = json.dumps(current)
-                if not existing.quotas_json or existing.quotas_json == "{}":
-                    existing.quotas_json = json.dumps(quotas)
-                # Only fill display fields when blank so admin edits stick.
-                if not existing.display_name:
-                    existing.display_name = d_name
-                if not existing.blurb:
-                    existing.blurb = d_blurb
-                if existing.monthly_price_cents is None:
-                    existing.monthly_price_cents = d_price
-                if not existing.monthly_credit_grant:
-                    existing.monthly_credit_grant = d_grant
-                if not existing.features_json or existing.features_json == "[]":
-                    existing.features_json = json.dumps(d_features)
-                if not existing.sort_order:
-                    existing.sort_order = d_sort
-                if existing.is_active is None:
-                    existing.is_active = True
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            continue
 
 
 def _seed_env_configs(db) -> None:
@@ -584,14 +408,21 @@ def _seed_env_configs(db) -> None:
             raise
 
 
+_CLIENT_OPEN_PERMS = ("marketing.view", "marketing.social_connect", "marketing.social_post",
+                      "marketing.email_blast", "marketing.ai_generate")
+
+
 def _seed_role_configs(db) -> None:
+    """Seed role permissions. Gootier is tokens-only: every feature is open to
+    clients, so their marketing perms are forced True (an old explicit False
+    from the plan era is overwritten). Other roles keep admin edits."""
     from sqlalchemy.exc import IntegrityError
     defaults = {
         "admin":      {"marketing.view": True, "marketing.email_blast": True, "marketing.social_post": True, "marketing.ai_generate": True, "admin.view": True},
         "marketing":  {"marketing.view": True, "marketing.email_blast": True, "marketing.social_post": True, "marketing.ai_generate": True},
         "tech":       {"admin.view": True},
         "strategist": {},
-        "client":     {},
+        "client":     {k: True for k in _CLIENT_OPEN_PERMS},
     }
     for role, perms in defaults.items():
         try:
@@ -601,7 +432,10 @@ def _seed_role_configs(db) -> None:
             else:
                 current = existing.perms_dict()
                 for k, v in perms.items():
-                    current.setdefault(k, v)
+                    if role == "client":
+                        current[k] = v
+                    else:
+                        current.setdefault(k, v)
                 existing.perms_json = json.dumps(current)
             db.commit()
         except IntegrityError:
@@ -631,12 +465,10 @@ def init_db() -> None:
         _upgrade_users(conn)
         _upgrade_social_connections(conn)
         _upgrade_media(conn)
-        _upgrade_tier_configs(conn)
     print("[init_db] migrations done", flush=True)
     from database import SessionLocal
     db = SessionLocal()
     try:
-        _seed_tier_configs(db)
         _seed_role_configs(db)
         _seed_env_configs(db)
         _encrypt_existing_tokens(db)

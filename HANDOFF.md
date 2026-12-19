@@ -1239,3 +1239,81 @@ Branch `copy/biztek-wording-2026-11-c`. Copy only, no plumbing touched.
 - **Legal must confirm** the contracting entity name. "Biztek.io" is a placeholder for the operator wording, not a confirmed legal entity.
 - Left alone: `APP_URL` default in `routes/web_routes.py` and the hostname redirect in `main.py` (functional), `jhome-tokens` element id and `onJhomeTokenBuy` (plumbing), `jhome_affiliates.py`, tests, docs, earlier HANDOFF history.
 - **Owner action (Google Cloud console, not code):** OAuth consent screen still shows App name `jhomeautomation.com` and a gmail support email; change to the product name and support@biztek.io.
+
+## Tokens only, no plans: design + plan (2026-12-19)
+
+Design only, no code. Branch `claude/tokens-only-billing-design-247369` (worktree
+`serene-bhaskara-94d80c`).
+
+- Spec (approved by the user 2026-12-19): `docs/superpowers/specs/2026-12-19-gootier-tokens-only-design.md`
+- Plan: `docs/superpowers/plans/2026-12-19-gootier-tokens-only-plan.md` (11 tasks + a Token Service PR)
+
+**Decisions (user, 2026-12-19):** delete plans outright; meter AI text, images, video,
+audio and email blasts (per recipient, proposed $1 per 1,000); social posts free; no
+monthly caps; one safety ceiling of 25K recipients per blast for everyone.
+
+**Facts found (production and origin/main, 2026-12-19):**
+- 18 accounts: 17 `trial`, 1 `gold` (the platform admin). 0 with a Stripe customer id, 0
+  with a future `subscribed_until`; no Stripe price ids on any `tier_configs` row. Nobody
+  has ever paid for a plan, so nothing to cancel, refund or convert. Query was read-only
+  via `railway ssh ... python -c` (models `User`, `TierConfig`).
+- The AI campaign builder (`/ai/generate`, MCP `draft-campaign`) **spends no tokens
+  today**; only a monthly plan quota limits it.
+- `check_sufficient` fails CLOSED on an unknown balance (raises to a 500) and returns a
+  string 402. House rule is fail open + the `purchase_url` body.
+- No token badge and no client 402 interceptor on main. A `token-guard.js` exists only on
+  the unmerged commit `6cd5c89` on this branch.
+- Backoffice wallet sharing works: Token Service has `shares_customer_balance` ON for
+  `gootier`; trial and purchases land in the shared `purchased` pool; one trial per
+  person (`group_has_trial`, `void_duplicate_trial`). Gap: `/internal/mcp/*` passes
+  `link_wallet=False`, so an older local account first reached by MCP stays ungrouped;
+  the plan's metered MCP routes fix that.
+
+**Traps:**
+- This branch is 68 commits behind `origin/main` and carries 5 old unmerged commits
+  (`6cd5c89` auth-kit restyle + 4 STATUS.md commits). Do not build on it: the plan's Task 0
+  branches `feat/tokens-only` from `origin/main` and cherry-picks only the docs commits.
+  HANDOFF.md and STATUS.md in the docs commit were taken from `origin/main` first, so they
+  cherry-pick cleanly.
+- `services/media.estimate_tokens` still converts at unit version 1; the Token Service
+  switched units on 2026-12-02, so pre-flight estimates under-shoot. Left as a follow-up.
+
+**Open:** build (separate Sonnet session), the Token Service rate PR
+(`gootier-email-recipient`), and telling the MCP Server design session
+(`local_ece2b9da-1542-4f3f-95cc-116c6bd4c861`) when billing is live.
+
+## Tokens only, no plans: build (2026-12-19)
+
+Branch `claude/tokens-only-billing-4ceba8` (built on `origin/main` `555c094`), PR against `main` (see PR body for the link). Executes the plan above. **Not deployed, not merged.** Full suite: 262 passed (baseline 199).
+
+**What changed**
+- `services/token_wallet.py`: `require_tokens` (fail-open pre-flight, house 402 body with `purchase_url`/`return_to`), `wallet_status_or_none`, `safe_return_to`, `to_display`; `debit_after_success` now needs `summary=` and sends `service="Gootier"`. `check_sufficient` deleted. `JTSClient.wallet_status` = one POST /wallets returning balance.
+- Metered: AI campaign builder (`/ai/generate`, MCP `draft-campaign`), email blasts per recipient sent (`services/blast_billing.py`, immediate and scheduler), all media routes. Social posts free. Safety ceiling 25K recipients per blast (`MAX_BLAST_RECIPIENTS`).
+- Removed: `services/quotas.py`, `TierConfig` and tier seeding, `/admin/plans`, plan pills, subscription webhooks (webhook now only handles `charge.refunded`), STRIPE_PRICE_* env keys, plan emails in the onboarding drip. `client` role is forced to have all five `marketing.*` perms at seed.
+- Left in DB, unused: `users.tier` (NOT NULL, default "trial"), `users.subscribed_until`, `users.stripe_customer_id`, table `tier_configs`. No drops.
+- MCP routes: second key `MCP_SERVER_INTERNAL_KEY`; metered routes link the shared Backoffice wallet (`customer_ref`); 402 `purchase_url` is `BACKOFFICE_BILLING_URL` for linked callers else `APP_URL/billing`, no `return_to`. `ensure-account` returns only `{"user_id"}` (no `tier`). MCP permission refusals use code `permission_denied` (was `plan_upgrade_required`); the MCP Server session should be told.
+- Front end: fleet token badge (`static/js/token-badge.js`, only in the logged-in shell), `GET /api/billing/tokens` -> `{balance_display, state}`, 402 interceptor (`token-guard.js`), `/billing` return_to flow, `jhome:tokens-changed` dispatched centrally in `tj-notify.js`. Service worker cache bumped to `gootier-v2`.
+- Whole-branch review findings fixed in `b10d83a`: onboarding emails no longer sell plans, profile plan pill removed, `safe_return_to` rejects control chars, `TJ.api` no longer shows "[object Object]", balances use `to_display` everywhere.
+
+**Token Service PR (separate repo, needed first):** https://github.com/jaymevsmith/jhome-token-service/pull/96 adds rate `gootier-email-recipient` ($0.001 per recipient, user decision 2026-12-19 "as spec"; category `fixed_price`, x1 markup, so customer price is exactly $0.001; a test pins it) and activity labels for `gootier-aicampaign-` and `gootier-blast-`. **Merge + deploy it and run its idempotent registration script before this PR merges**, or blast debits fail (logged, fail-open, so blasts would be free).
+
+**For the user (operator steps, not done here)**
+1. Merge/deploy Token Service PR #96, run the registration, confirm the rate exists.
+2. Read-only check the `gootier` App row in the Token Service: `trial_tokens == 250000`, `shares_customer_balance` true, `hold_trial_until_verified` false. Not checked from this session.
+3. Set `MCP_SERVER_INTERNAL_KEY` (same value as the MCP Server's) and `BACKOFFICE_BILLING_URL` via `/admin/env` or Railway; optional `MAX_BLAST_RECIPIENTS`. Never paste values in chat.
+4. Merge this PR (= deploy), then verify on the running container (probe in plan Task 11 Step 5), draft a campaign with a test account and confirm the wallet line, then tell the MCP Server design session (`local_ece2b9da-1542-4f3f-95cc-116c6bd4c861`).
+5. Live subscribers/Stripe: none exist (0 paid accounts on 2026-12-19). Stripe was not touched; the old Stripe products/prices and the webhook endpoint subscription events can be retired by the user.
+
+**Open / not done**
+- Admin pages still show subscriber counts and edit `tier`/`subscribed_until` (`routes/admin_routes.py`, `admin_users.html`); harmless, admin-only. `templates/terms.html` still says subscriptions are billed in advance through Stripe: legal wording, needs the user's say-so.
+- Pre-existing vendor names in user-facing copy ("fal", "Veo") in compose/assets/studio templates; not touched.
+- `estimate_tokens` still uses unit version 1 (estimates under-shoot).
+- Scheduler can double-send a due blast with two workers (pre-existing; debit is idempotent per blast id).
+- Not verified: real billable 402 redirect end to end, ≤1024px badge in the Aurora theme, iOS safe area. Badge was checked in the in-app browser with stubbed responses only.
+- Rate/model: `DEFAULT_MODEL` changed to `claude-sonnet-5` so it matches Token Service rate key `anthropic-sonnet-5` (the old model had no rate).
+
+**Traps**
+- The worktree started on an old base 68 commits behind; reset to `origin/main` before cherry-picking the two docs commits (HANDOFF/STATUS conflicted and were merged by keeping both).
+- `users.tier` default still fills "trial" on signup, so any leftover `tier == "trial"` check passes for everyone: that is how the plan emails nearly shipped. Grep `tier` after touching billing.
+- Token Service categories: `email` does not exist; `telephony` carries x3 markup, which would have made the price $0.003.
+- `safe_return_to` must reject tab/newline (browsers strip them, turning `/\t/evil.com` into `//evil.com`).

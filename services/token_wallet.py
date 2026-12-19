@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from display import format_tokens
 from models import User
 from services.jts_client import InsufficientTokensError, JTSClient, JTSError
 
@@ -94,10 +95,8 @@ def balance_tokens_or_none(db: Session, user: User) -> Optional[int]:
     non-JTSError transport failures (httpx connect/read errors are not JTSError
     subclasses, and a host that stops answering entirely raises those).
 
-    Deliberately NOT used by check_sufficient. Failing open on a label is not
-    the same decision as failing open on an authorization: a balance we cannot
-    read is not a balance we may authorize a charge against, so the spend gate
-    keeps raising.
+    The spend gate (require_tokens) makes the same fail-open choice, but raises
+    402 on a definite shortfall.
     """
     try:
         return balance_tokens(db, user)
@@ -110,32 +109,74 @@ def balance_tokens_or_none(db: Session, user: User) -> Optional[int]:
         return None
 
 
-def check_sufficient(db: Session, user: User, estimated_tokens: int) -> None:
-    """Soft pre-flight gate — not atomic, purely UX (see design doc 'Debit timing').
-    Raises 402 if the current balance clearly can't cover the estimate."""
-    current = balance_tokens(db, user)
-    if current < estimated_tokens:
-        # get_balance() only returns the raw token count today (by design, from
-        # an earlier approved task) — no `_display` field is available here to
-        # render instead. Per JTS's own integration doc, dividing by 1000 and
-        # rounding is the documented fallback for a response shape that doesn't
-        # carry a `_display` field yet; this isn't a "recompute instead of
-        # rendering `_display`" oversight.
-        raise HTTPException(
-            status_code=402,
-            detail=f"Insufficient tokens: you have {current // 1000}, this needs "
-                   f"about {estimated_tokens // 1000}. Top up at /billing.",
-        )
+def to_display(raw_tokens: int) -> int:
+    """Same conversion the Token Service's balance_display uses."""
+    return round(raw_tokens / 1000)
+
+
+def safe_return_to(value: Optional[str]) -> Optional[str]:
+    """Only a same-site relative path survives ("/x", never "//x" or a scheme)."""
+    if not value or not value.startswith("/") or value.startswith("//") or "\\" in value:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return None
+    return value
+
+
+def wallet_status_or_none(db: Session, user: User) -> Optional[dict]:
+    """One POST /wallets: ensures the wallet, applies customer_ref grouping
+    (shared Backoffice wallet), returns balances. None = unknown (Token
+    Service unreachable or erroring) -- never 'zero'."""
+    try:
+        st = _client().wallet_status(str(user.id), email=user.email,
+                                     customer_ref=user.jhome_sub)
+    except Exception:
+        log.warning("wallet status unavailable: user=%s", user.id, exc_info=True)
+        return None
+    if user.jts_wallet_id is None:
+        user.jts_wallet_id = st["wallet_id"]
+        db.commit()
+    return st
+
+
+def require_tokens(db: Session, user: User, estimated_tokens: int, *,
+                   return_to: Optional[str], purchase_url: Optional[str] = None) -> None:
+    """Pre-flight spend gate (house rule). Raises 402 ONLY on a definite
+    shortfall; an unknown balance lets the work proceed (fail open)."""
+    st = wallet_status_or_none(db, user)
+    if st is None or st.get("balance_tokens") is None:
+        return
+    if st["balance_tokens"] >= estimated_tokens:
+        return
+    have = st.get("balance_display")
+    if have is None:
+        have = to_display(st["balance_tokens"])
+    need = to_display(estimated_tokens)
+    detail = {
+        "error": "insufficient_tokens",
+        "purchase_url": purchase_url or "/billing",
+        "balance_display": have,
+        "required_display": need,
+        "message": f"This needs about {format_tokens(need)} tokens; you have {format_tokens(have)}.",
+    }
+    rt = safe_return_to(return_to)
+    if rt:
+        detail["return_to"] = rt
+    raise HTTPException(status_code=402, detail=detail)
+
+
+SERVICE_NAME = "Gootier"
 
 
 def debit_after_success(db: Session, user: User, model_key: str, request_id: str,
-                         **usage) -> Optional[dict]:
+                        *, summary: str, **usage) -> Optional[dict]:
     """Call only after the AI/media call has already succeeded. Never raises —
     a debit failure must not undo or block a result the user already has;
     it's logged loudly instead so it can be reconciled manually."""
     try:
         wallet_id = ensure_wallet(db, user)
-        return _client().debit(wallet_id, model_key, request_id, **usage)
+        return _client().debit(wallet_id, model_key, request_id,
+                               service=SERVICE_NAME, summary=summary[:120], **usage)
     except InsufficientTokensError:
         log.error("token debit found insufficient balance after success: "
                   "user=%s model_key=%s request_id=%s", user.id, model_key, request_id)

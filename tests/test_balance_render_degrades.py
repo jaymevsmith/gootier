@@ -11,9 +11,9 @@ handler -- an Internal Server Error immediately after a successful sign-in.
 
 An unreachable Token Service means the balance is UNKNOWN, not zero (the same
 fail-open rule services/token_wallet.debit_after_success already follows), so
-these renders show a placeholder instead of dying. Spend GATES are deliberately
-NOT covered by this: check_sufficient must keep raising, because failing open on
-a label and failing open on an authorization are different decisions.
+these renders show a placeholder instead of dying. The spend gate
+(require_tokens) fails open on an unknown balance too, and is tested in
+tests/test_token_wallet.py.
 """
 import httpx
 import pytest
@@ -87,14 +87,6 @@ def test_balance_or_none_is_none_when_jts_is_unreachable(db, monkeypatch):
     looks like once the host stops answering at all."""
     monkeypatch.setattr(token_wallet, "_client", lambda: UnreachableJTSClient())
     assert token_wallet.balance_tokens_or_none(db, _user(db)) is None
-
-
-def test_check_sufficient_still_raises_when_jts_errors(db, monkeypatch):
-    """The spend gate must NOT inherit the fail-open behaviour above: a balance
-    we cannot read is not a balance we may authorize a charge against."""
-    monkeypatch.setattr(token_wallet, "_client", lambda: BrokenJTSClient())
-    with pytest.raises(JTSError):
-        token_wallet.check_sufficient(db, _user(db), 1_000)
 
 
 # --------------------------------------------------------------------------- #

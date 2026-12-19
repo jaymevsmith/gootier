@@ -17,7 +17,7 @@ from database import get_db
 from display import install_filters
 from models import MediaAsset, MediaJob, User, log_action
 from services.env_config import get_env
-from services.token_wallet import balance_tokens_or_none
+from services.token_wallet import balance_tokens_or_none, to_display
 from services.media import (
     ACCEPTED_IMAGE_TYPES, MAX_UPLOAD_BYTES,
     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
@@ -63,7 +63,7 @@ async def assets_page(
     return templates.TemplateResponse(request, "assets.html", {
         "user": user,
         "assets": items,
-        "credit_balance": None if raw_balance is None else raw_balance // 1000,
+        "credit_balance": None if raw_balance is None else to_display(raw_balance),
         "kinds": VALID_KINDS,
     })
 
@@ -204,13 +204,13 @@ async def media_catalog(user: User = Depends(get_current_user), db: Session = De
     usage (real fal duration, real Anthropic tokens, etc.) through the Jhome
     Token Service, not a flat per-model number, so there's no single accurate
     figure to show per model. Affordability is enforced server-side at
-    submit time (see services/token_wallet.check_sufficient) — the client
+    submit time (see services/token_wallet.require_tokens) — the client
     doesn't do a pre-flight cost comparison.
     """
     raw_balance = balance_tokens_or_none(db, user)
     # null, not 0, when the Token Service could not answer -- the modals this
     # feeds must still open, and "0" would read as "you are out of tokens".
-    bal = None if raw_balance is None else raw_balance // 1000
+    bal = None if raw_balance is None else to_display(raw_balance)
     out = {"balance": bal, "models": {}}
     for kind, options in MEDIA_MODEL_CATALOG.items():
         out["models"][kind] = [
@@ -286,8 +286,8 @@ async def create_image_job(
         )
 
     from services.media import estimate_tokens
-    from services.token_wallet import check_sufficient
-    check_sufficient(db, user, estimate_tokens(model["key"]))
+    from services.token_wallet import require_tokens
+    require_tokens(db, user, estimate_tokens(model["key"]), return_to="/compose")
 
     webhook_token = py_secrets.token_urlsafe(24)
     job = MediaJob(
@@ -329,6 +329,11 @@ async def create_image_job(
 
     db.refresh(job)
     return _serialize_job(job)
+
+
+def _job_debit_summary(job, units) -> str:
+    """One-line, vendor-free description of a finished job for the wallet activity."""
+    return f"AI video, {units}s" if job.kind == "video" else "AI image"
 
 
 def _mark_failed(db: Session, user: User, job: MediaJob, error: str) -> None:
@@ -396,6 +401,7 @@ async def get_media_job(
                 db, user, model_key=JTS_RATE_KEY[job.model_key],
                 request_id=f"gootier-mediajob-{job.id}",
                 units=units,
+                summary=_job_debit_summary(job, units),
             )
             log_action(db, user, "UPDATE", "MediaJob", str(job.id), detail="completed")
         except Exception as e:
@@ -609,8 +615,9 @@ async def create_compose_job(
 
     if narration_chars:
         from services.media import estimate_tokens
-        from services.token_wallet import check_sufficient
-        check_sufficient(db, user, estimate_tokens("eleven-turbo", units=narration_chars))
+        from services.token_wallet import require_tokens
+        require_tokens(db, user, estimate_tokens("eleven-turbo", units=narration_chars),
+                       return_to="/studio")
 
     job = MediaJob(
         user_id=user.id,
@@ -714,6 +721,7 @@ async def _run_compose_job(job_id: int, clip_urls: list, keep_original: bool,
                     db, user, model_key=JTS_RATE_KEY["eleven-turbo"],
                     request_id=f"gootier-mediajob-{job.id}",
                     units=narration_chars,
+                    summary=f"AI narration, {narration_chars} chars",
                 )
             log.info("compose job %s done -> %s", job.id, url)
         finally:
@@ -789,14 +797,14 @@ async def compose_ai_plan(
         "prompt": (c.prompt or "")[:200],
     } for i, c in enumerate(ordered_clips)]
 
-    from services.token_wallet import check_sufficient, debit_after_success
+    from services.token_wallet import require_tokens, debit_after_success
     # Conservative pre-flight estimate: ~2000 input + 2048 max output tokens
     # at anthropic-sonnet-5 blended pricing ($3/$15 per 1M). Real debit below
     # always uses the actual reported usage, never this estimate.
-    check_sufficient(db, user, estimated_tokens=40_000)
+    require_tokens(db, user, 40_000, return_to="/studio")
 
     # 2) Call Sonnet for the plan.
-    from services.ai_generator import plan_video_compose
+    from services.ai_generator import DEFAULT_MODEL_RATE_KEY, plan_video_compose
     try:
         result = plan_video_compose(
             brief=payload.brief,
@@ -811,9 +819,10 @@ async def compose_ai_plan(
     usage = result.pop("_usage")
     plan = result
     debit_after_success(
-        db, user, model_key="anthropic-sonnet-5",
+        db, user, model_key=DEFAULT_MODEL_RATE_KEY,
         request_id=f"gootier-aiplan-{py_secrets.token_urlsafe(12)}",
         input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
+        summary="AI video plan",
     )
 
     # 3) Sanitize the plan against the same allowlists the compose endpoint uses.
@@ -931,8 +940,9 @@ async def create_music_job(
     """
     import asyncio as _asyncio
     from services.media import estimate_tokens
-    from services.token_wallet import check_sufficient
-    check_sufficient(db, user, estimate_tokens("stable-audio", units=payload.seconds))
+    from services.token_wallet import require_tokens
+    require_tokens(db, user, estimate_tokens("stable-audio", units=payload.seconds),
+                   return_to="/studio")
     job = MediaJob(
         user_id=user.id,
         kind="audio",
@@ -980,6 +990,7 @@ async def _run_music_job(job_id: int, prompt: str, seconds: int, user_id: int) -
                 db, user, model_key=JTS_RATE_KEY["stable-audio"],
                 request_id=f"gootier-mediajob-{job.id}",
                 units=seconds,
+                summary=f"AI music, {seconds}s",
             )
             log.info("music job %s done -> %s", job.id, url)
         except Exception as e:
@@ -1011,10 +1022,11 @@ async def create_video_job(
         raise HTTPException(status_code=400, detail="Reference asset not found or not yours.")
 
     from services.media import billed_video_seconds, estimate_tokens
-    from services.token_wallet import check_sufficient
-    check_sufficient(
+    from services.token_wallet import require_tokens
+    require_tokens(
         db, user,
         estimate_tokens(model["key"], units=billed_video_seconds(model["endpoint"], payload.duration_seconds)),
+        return_to="/compose",
     )
 
     webhook_token = py_secrets.token_urlsafe(24)
@@ -1118,6 +1130,7 @@ async def fal_webhook(
                 db, job.user, model_key=JTS_RATE_KEY[job.model_key],
                 request_id=f"gootier-mediajob-{job.id}",
                 units=units,
+                summary=_job_debit_summary(job, units),
             )
             log_action(db, job.user, "UPDATE", "MediaJob", str(job.id),
                        detail="completed via webhook")
