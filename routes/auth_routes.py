@@ -171,7 +171,6 @@ async def signup_submit(
         email=email,
         hashed_password=hash_password(password),
         role="client",
-        tier="trial",
         is_active=True,
         is_verified=False,
         referral_code=ref.strip() or None,

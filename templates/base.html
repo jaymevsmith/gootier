@@ -60,7 +60,6 @@
       {% if user and user.has_role('admin') %}
       <div class="nav-section-label">Admin</div>
       <a href="/admin/users" class="{% if request.url.path.startswith('/admin/users') %}active{% endif %}"><i class="fas fa-users-gear"></i> Users</a>
-      <a href="/admin/plans" class="{% if request.url.path.startswith('/admin/plans') %}active{% endif %}"><i class="fas fa-tags"></i> Plans &amp; packs</a>
       <a href="/admin/env"   class="{% if request.url.path.startswith('/admin/env') %}active{% endif %}"><i class="fas fa-key"></i> Env &amp; Keys</a>
       <a href="/admin/logs"  class="{% if request.url.path.startswith('/admin/logs') %}active{% endif %}"><i class="fas fa-clock-rotate-left"></i> Activity log</a>
       {% endif %}
@@ -170,9 +169,6 @@
   <div class="g-more-grid">
     <a href="/admin/users" class="g-more-tile {{ 'active' if p.startswith('/admin/users') }}">
       <i class="fas fa-users" aria-hidden="true"></i><span>Users</span>
-    </a>
-    <a href="/admin/plans" class="g-more-tile {{ 'active' if p.startswith('/admin/plans') }}">
-      <i class="fas fa-tags" aria-hidden="true"></i><span>Plans</span>
     </a>
     <a href="/admin/env" class="g-more-tile {{ 'active' if p.startswith('/admin/env') }}">
       <i class="fas fa-key" aria-hidden="true"></i><span>Env</span>

@@ -1,7 +1,4 @@
 import logging
-from datetime import datetime
-from typing import Optional
-
 import stripe
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -11,7 +8,7 @@ from sqlalchemy.orm import Session
 from auth import get_current_user
 from database import get_db
 from display import install_filters
-from models import TierConfig, User, log_action
+from models import User
 from services.affiliates import affiliates
 from services.env_config import get_env
 
@@ -32,28 +29,6 @@ def _ensure_stripe_key() -> str:
         raise HTTPException(status_code=503, detail="Stripe is not configured")
     stripe.api_key = key
     return key
-
-# Tier keys we render on the billing page (in this order).  "trial" is
-# excluded because trial isn't a Stripe-purchasable plan — it's the default
-# state for new accounts.
-_BILLING_TIER_KEYS = ("bronze", "silver", "gold")
-
-
-def _price_id_to_tier_key(db: Session) -> dict:
-    """Reverse lookup for the Stripe webhook: price_id -> tier_key.
-
-    Includes both the monthly and yearly price IDs so a yearly subscription
-    resolves to the same tier as its monthly counterpart.
-    """
-    out: dict = {}
-    for r in db.query(TierConfig).filter(TierConfig.tier.in_(_BILLING_TIER_KEYS)).all():
-        monthly_pid = r.stripe_price_id or get_env(f"STRIPE_PRICE_{r.tier.upper()}", "")
-        if monthly_pid:
-            out[monthly_pid] = r.tier
-        if r.yearly_stripe_price_id:
-            out[r.yearly_stripe_price_id] = r.tier
-    return out
-
 
 # ------------------------------ Pages ------------------------------ #
 
@@ -133,7 +108,6 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
     webhook_secret = _stripe_webhook_secret()
     if not webhook_secret:
         raise HTTPException(status_code=503, detail="Stripe webhook not configured")
-    _ensure_stripe_key()  # webhook handlers also call stripe.Subscription.retrieve
     payload = await request.body()
     signature = request.headers.get("stripe-signature", "")
     try:
@@ -141,118 +115,21 @@ async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
     except (ValueError, stripe.error.SignatureVerificationError) as e:
         raise HTTPException(status_code=400, detail=f"Invalid webhook: {e}")
 
+    # Tokens only: subscription and checkout events are ignored (200). Token
+    # purchases are handled by the Token Service's own webhook.
     etype = event["type"]
     obj = event["data"]["object"]
 
-    if etype == "checkout.session.completed":
-        # Token-pack purchases now go through JTS's own checkout + webhook
-        # entirely out of band — this handler only needs to cover Gootier's
-        # own tier-subscription checkout (mode=subscription).
-        #
-        # No compatibility shim was added for the old local-ledger topup
-        # Checkout flow (_handle_topup_completed, removed alongside the route
-        # that created those sessions) even though a customer with an old
-        # topup Checkout URL still open at deploy time could complete payment
-        # after deploy and land here with no matching handler (this handler
-        # silently no-ops for that session type, returning 200 OK per Stripe's
-        # webhook contract, without granting anything). This is intentionally
-        # not handled: Gootier is pre-launch with no real paying customers or
-        # live topup sessions (see
-        # docs/superpowers/specs/2026-07-17-jhome-token-service-migration-design.md),
-        # so there is no possible in-flight old-style Checkout session for
-        # this gap to affect. Revisit if this ever changes.
-        _handle_checkout_completed(db, obj)
-    elif etype == "customer.subscription.updated":
-        _handle_subscription_updated(db, obj)
-    elif etype == "customer.subscription.deleted":
-        _handle_subscription_cancelled(db, obj)
-    elif etype == "charge.refunded":
+    if etype == "charge.refunded":
         _handle_charge_refunded(db, obj)
 
     return JSONResponse({"received": True})
 
 
-def _resolve_user(db: Session, customer_id: str = "", user_id_str: str = "") -> Optional[User]:
-    if user_id_str and user_id_str.isdigit():
-        u = db.query(User).filter(User.id == int(user_id_str)).first()
-        if u:
-            return u
-    if customer_id:
-        return db.query(User).filter(User.stripe_customer_id == customer_id).first()
-    return None
-
-
-def _handle_checkout_completed(db: Session, session_obj: dict) -> None:
-    metadata = session_obj.get("metadata") or {}
-    user = _resolve_user(
-        db,
-        customer_id=session_obj.get("customer", "") or "",
-        user_id_str=metadata.get("user_id", "") or session_obj.get("client_reference_id", "") or "",
-    )
-    if not user:
-        return
-
-    tier = metadata.get("tier")
-    sub_id = session_obj.get("subscription")
-    customer_id = session_obj.get("customer")
-
-    if customer_id:
-        user.stripe_customer_id = customer_id
-    if tier and tier in _BILLING_TIER_KEYS:
-        user.tier = tier
-    if sub_id:
-        try:
-            sub = stripe.Subscription.retrieve(sub_id)
-            user.subscribed_until = datetime.utcfromtimestamp(sub["current_period_end"])
-        except stripe.error.StripeError:
-            pass
-    db.commit()
-    log_action(db, user, "SUBSCRIBE", "User", str(user.id),
-               detail=f"Tier upgraded to {user.tier} via Stripe checkout")
-
-    amount_total = session_obj.get("amount_total")
-    # Report under the invoice id (in_...) when present — charge.refunded
-    # reports charge["invoice"], and the hub matches invoice_id exactly, so
-    # this is what lets a refunded first payment reverse the commission.
-    payment_ref = session_obj.get("invoice") or session_obj.get("id") or ""
-    if amount_total is not None:
-        affiliates.report_payment(user.id, amount_total, payment_ref or f"sub-{user.id}")
-
-
-def _handle_subscription_updated(db: Session, sub_obj: dict) -> None:
-    user = _resolve_user(db, customer_id=sub_obj.get("customer", "") or "")
-    if not user:
-        return
-    items = (sub_obj.get("items") or {}).get("data") or []
-    if items:
-        price_id = (items[0].get("price") or {}).get("id")
-        mapped = _price_id_to_tier_key(db).get(price_id)
-        if mapped:
-            user.tier = mapped
-    period_end = sub_obj.get("current_period_end")
-    if period_end:
-        user.subscribed_until = datetime.utcfromtimestamp(period_end)
-    db.commit()
-    log_action(db, user, "UPDATE", "User", str(user.id), detail="Subscription updated")
-
-
-def _handle_subscription_cancelled(db: Session, sub_obj: dict) -> None:
-    user = _resolve_user(db, customer_id=sub_obj.get("customer", "") or "")
-    if not user:
-        return
-    user.tier = "trial"
-    user.subscribed_until = None
-    db.commit()
-    log_action(db, user, "UPDATE", "User", str(user.id), detail="Subscription cancelled — reverted to trial")
-
-
 def _handle_charge_refunded(db: Session, charge_obj: dict) -> None:
     """Report the refund to Jhome Affiliates.
 
-    NOTE: Gootier had no pre-existing refund-handling business logic (no
-    tier/credit reversal on refund) before this integration — this handler
-    only adds affiliate-hub reporting and intentionally does not invent new
-    tier-downgrade or credit-clawback behavior Gootier didn't already have.
+    Affiliate-hub reporting only; no tier or credit reversal (there are no tiers).
     """
     invoice_id = charge_obj.get("invoice") or charge_obj.get("id") or ""
     if invoice_id:

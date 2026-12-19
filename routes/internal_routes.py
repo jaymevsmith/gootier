@@ -78,7 +78,6 @@ def _create_user(db: Session, email: str, jhome_sub: str | None, name: str | Non
             email=email,
             hashed_password=hash_password(secrets.token_urlsafe(32)),
             role="client",
-            tier="trial",
             is_active=True,
             is_verified=True,
             nickname=name or username,

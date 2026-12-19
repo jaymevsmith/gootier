@@ -13,7 +13,7 @@ from database import get_db
 from display import install_filters
 from models import (
     ActionLog, EmailBlast, EnvConfig, SocialConnection, SocialPost,
-    TierConfig, User, log_action,
+    User, log_action,
 )
 from services.env_config import list_for_admin, set_env
 
@@ -84,20 +84,6 @@ async def admin_env_page(
     if not user.has_role("admin"):
         raise HTTPException(status_code=403, detail="Admin access required")
     return templates.TemplateResponse(request, "admin_env.html", _ctx(user))
-
-
-@router.get("/admin/plans")
-async def admin_plans_page(
-    request: Request,
-    user: User = Depends(get_current_user_optional),
-):
-    """Admin editor for the billing page: subscription tiers.
-    Everything visible to end users on /billing is editable here."""
-    if not user:
-        return RedirectResponse(url="/login", status_code=303)
-    if not user.has_role("admin"):
-        raise HTTPException(status_code=403, detail="Admin access required")
-    return templates.TemplateResponse(request, "admin_plans.html", _ctx(user))
 
 
 @router.get("/admin/logs")
@@ -329,147 +315,3 @@ async def list_logs(
 
 def _split(csv: str) -> List[str]:
     return [s.strip() for s in (csv or "").split(",") if s.strip()]
-
-
-# --------------------------------------------------------------------------- #
-# Plans API — backs /admin/plans
-# --------------------------------------------------------------------------- #
-
-class TierQuotas(BaseModel):
-    """The four enforced limits in services/quotas.py.  Null = unlimited."""
-    social_connections: Optional[int] = None
-    posts_per_month: Optional[int] = None
-    blasts_per_month: Optional[int] = None
-    ai_generations_per_month: Optional[int] = None
-
-
-class TierUpdate(BaseModel):
-    """All fields optional; we only patch the ones the admin sent."""
-    display_name: Optional[str] = None
-    blurb: Optional[str] = None
-    monthly_price_cents: Optional[int] = None
-    stripe_price_id: Optional[str] = None
-    yearly_stripe_price_id: Optional[str] = None
-    sort_order: Optional[int] = None
-    is_active: Optional[bool] = None
-    features: Optional[List[str]] = None
-    quotas: Optional[TierQuotas] = None
-
-
-_PLANS_VALID_TIERS = ("trial", "bronze", "silver", "gold")
-
-
-_QUOTA_KEYS = (
-    "social_connections", "posts_per_month",
-    "blasts_per_month", "ai_generations_per_month",
-)
-
-
-def _serialize_tier(t: TierConfig, *, user_count: int = 0) -> dict:
-    quotas = t.quotas_dict() or {}
-    return {
-        "tier": t.tier,
-        "display_name": t.display_name or t.tier.title(),
-        "blurb": t.blurb or "",
-        "monthly_price_cents": t.monthly_price_cents or 0,
-        "monthly_price_display": f"${(t.monthly_price_cents or 0) / 100:.2f}",
-        "stripe_price_id": t.stripe_price_id or "",
-        "yearly_stripe_price_id": t.yearly_stripe_price_id or "",
-        "yearly_price_display": f"${((t.monthly_price_cents or 0) * 10) / 100:.2f}",
-        "features": t.features_list(),
-        "sort_order": int(t.sort_order or 0),
-        "is_active": bool(t.is_active if t.is_active is not None else True),
-        # Enforced limits — only render the four keys the quota engine knows
-        # about so the UI stays in sync with services/quotas.py.
-        "quotas": {k: quotas.get(k) for k in _QUOTA_KEYS},
-        # Number of users currently on this tier — admin needs to see who
-        # they're about to affect before lowering a quota.
-        "user_count": user_count,
-    }
-
-
-@router.get("/api/admin/tiers")
-async def list_tiers(
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    _admin: User = Depends(require_admin),
-):
-    rows = db.query(TierConfig).order_by(TierConfig.sort_order.asc(), TierConfig.tier.asc()).all()
-    # One aggregate query — count active users grouped by tier — so the UI
-    # can tell the admin how many real accounts each quota change affects.
-    counts_q = (
-        db.query(User.tier, func.count(User.id))
-        .filter(User.is_active == True)  # noqa: E712
-        .group_by(User.tier)
-        .all()
-    )
-    counts = {tier: int(n) for tier, n in counts_q}
-    return {"tiers": [_serialize_tier(r, user_count=counts.get(r.tier, 0)) for r in rows]}
-
-
-@router.patch("/api/admin/tiers/{tier_key}")
-async def update_tier(
-    tier_key: str,
-    payload: TierUpdate,
-    db: Session = Depends(get_db),
-    admin: User = Depends(require_admin),
-):
-    import json as _json
-    if tier_key not in _PLANS_VALID_TIERS:
-        raise HTTPException(status_code=404, detail=f"Unknown tier: {tier_key}")
-    row = db.query(TierConfig).filter(TierConfig.tier == tier_key).first()
-    if not row:
-        raise HTTPException(status_code=404, detail=f"Tier row missing for {tier_key} — re-run init_db")
-
-    changed: list = []
-    if payload.display_name is not None and payload.display_name.strip():
-        row.display_name = payload.display_name.strip()[:80]
-        changed.append("display_name")
-    if payload.blurb is not None:
-        row.blurb = payload.blurb.strip()[:280]
-        changed.append("blurb")
-    if payload.monthly_price_cents is not None:
-        row.monthly_price_cents = max(0, int(payload.monthly_price_cents))
-        changed.append("monthly_price_cents")
-    if payload.stripe_price_id is not None:
-        row.stripe_price_id = payload.stripe_price_id.strip()[:120] or None
-        changed.append("stripe_price_id")
-    if payload.yearly_stripe_price_id is not None:
-        row.yearly_stripe_price_id = payload.yearly_stripe_price_id.strip()[:120] or None
-        changed.append("yearly_stripe_price_id")
-    if payload.sort_order is not None:
-        row.sort_order = int(payload.sort_order)
-        changed.append("sort_order")
-    if payload.is_active is not None:
-        row.is_active = bool(payload.is_active)
-        changed.append("is_active")
-    if payload.features is not None:
-        # Cap at 12 bullets, 120 chars each — sane defaults to prevent abuse.
-        clean = [str(f).strip()[:120] for f in payload.features if str(f).strip()][:12]
-        row.features_json = _json.dumps(clean)
-        changed.append("features")
-
-    # Enforced quotas — written to quotas_json so services/quotas.py picks
-    # them up on the next request.  null on any key = unlimited for that key.
-    if payload.quotas is not None:
-        existing_q = row.quotas_dict() or {}
-        for k in _QUOTA_KEYS:
-            new_val = getattr(payload.quotas, k)
-            if new_val is None:
-                # Treat -1 / None / blank as "unlimited" — remove the key
-                # from quotas_json so services/quotas.py.get_quota returns None.
-                existing_q.pop(k, None)
-            else:
-                existing_q[k] = max(0, int(new_val))
-        row.quotas_json = _json.dumps(existing_q)
-        changed.append("quotas")
-
-    db.commit()
-    log_action(db, admin, "UPDATE", "TierConfig", tier_key, detail=f"changed: {','.join(changed) or 'none'}")
-    # Fresh user-count so the UI stays accurate after save (cheap single query).
-    user_count = (
-        db.query(User)
-        .filter(User.tier == tier_key, User.is_active == True)  # noqa: E712
-        .count()
-    )
-    return _serialize_tier(row, user_count=user_count)
