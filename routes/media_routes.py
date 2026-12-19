@@ -331,6 +331,11 @@ async def create_image_job(
     return _serialize_job(job)
 
 
+def _job_debit_summary(job, units) -> str:
+    """One-line, vendor-free description of a finished job for the wallet activity."""
+    return f"AI video, {units}s" if job.kind == "video" else "AI image"
+
+
 def _mark_failed(db: Session, user: User, job: MediaJob, error: str) -> None:
     """No refund needed — under JTS billing, nothing is charged until the job
     succeeds (see fal_webhook), so a failure before that point never spent
@@ -396,6 +401,7 @@ async def get_media_job(
                 db, user, model_key=JTS_RATE_KEY[job.model_key],
                 request_id=f"gootier-mediajob-{job.id}",
                 units=units,
+                summary=_job_debit_summary(job, units),
             )
             log_action(db, user, "UPDATE", "MediaJob", str(job.id), detail="completed")
         except Exception as e:
@@ -714,6 +720,7 @@ async def _run_compose_job(job_id: int, clip_urls: list, keep_original: bool,
                     db, user, model_key=JTS_RATE_KEY["eleven-turbo"],
                     request_id=f"gootier-mediajob-{job.id}",
                     units=narration_chars,
+                    summary=f"AI narration, {narration_chars} chars",
                 )
             log.info("compose job %s done -> %s", job.id, url)
         finally:
@@ -814,6 +821,7 @@ async def compose_ai_plan(
         db, user, model_key="anthropic-sonnet-5",
         request_id=f"gootier-aiplan-{py_secrets.token_urlsafe(12)}",
         input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
+        summary="AI video plan",
     )
 
     # 3) Sanitize the plan against the same allowlists the compose endpoint uses.
@@ -980,6 +988,7 @@ async def _run_music_job(job_id: int, prompt: str, seconds: int, user_id: int) -
                 db, user, model_key=JTS_RATE_KEY["stable-audio"],
                 request_id=f"gootier-mediajob-{job.id}",
                 units=seconds,
+                summary=f"AI music, {seconds}s",
             )
             log.info("music job %s done -> %s", job.id, url)
         except Exception as e:
@@ -1118,6 +1127,7 @@ async def fal_webhook(
                 db, job.user, model_key=JTS_RATE_KEY[job.model_key],
                 request_id=f"gootier-mediajob-{job.id}",
                 units=units,
+                summary=_job_debit_summary(job, units),
             )
             log_action(db, job.user, "UPDATE", "MediaJob", str(job.id),
                        detail="completed via webhook")

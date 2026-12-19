@@ -163,13 +163,14 @@ def test_debit_after_success_passes_through_usage_and_request_id(db, monkeypatch
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-123", units=1,
+        request_id="gootier-mediajob-123", units=1, summary="AI image",
     )
 
     assert result["tokens_charged"] == 8100
     assert fake.debit_calls == [{
         "wallet_id": 999, "model_key": "fal-nano-banana-2",
         "request_id": "gootier-mediajob-123", "units": 1,
+        "service": "Gootier", "summary": "AI image",
     }]
 
 
@@ -183,7 +184,7 @@ def test_debit_after_success_never_raises_on_insufficient_tokens(db, monkeypatch
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-124", units=1,
+        request_id="gootier-mediajob-124", units=1, summary="AI image",
     )
 
     assert result is None
@@ -196,7 +197,7 @@ def test_debit_after_success_never_raises_on_generic_jts_error(db, monkeypatch):
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-125", units=1,
+        request_id="gootier-mediajob-125", units=1, summary="AI image",
     )
 
     assert result is None
@@ -214,6 +215,7 @@ def test_debit_after_success_never_raises_on_non_jts_exception(db, monkeypatch):
     result = token_wallet.debit_after_success(
         db, user, model_key="anthropic-sonnet-5",
         request_id="gootier-aiplan-127", input_tokens=100, output_tokens=200,
+        summary="AI video plan",
     )
 
     assert result is None
@@ -231,7 +233,7 @@ def test_debit_after_success_never_raises_when_ensure_wallet_fails(db, monkeypat
 
     result = token_wallet.debit_after_success(
         db, user, model_key="fal-nano-banana-2",
-        request_id="gootier-mediajob-126", units=1,
+        request_id="gootier-mediajob-126", units=1, summary="AI image",
     )
 
     assert result is None
@@ -296,3 +298,13 @@ def test_wallet_status_or_none_links_customer_ref(db, monkeypatch):
     u = _user(db); u.jhome_sub = "sub-9"; db.commit()
     token_wallet.wallet_status_or_none(db, u)
     assert fake.ensure_wallet_calls[-1] == (str(u.id), "sub-9")
+
+
+def test_debit_sends_service_and_summary(db, monkeypatch):
+    fake = FakeJTSClient()
+    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
+    token_wallet.debit_after_success(db, _user(db), "fal-veo-3.1", "gootier-mediajob-1",
+                                     summary="AI video, 8s", units=8)
+    call = fake.debit_calls[-1]
+    assert call["service"] == "Gootier" and call["summary"] == "AI video, 8s"
+    assert call["units"] == 8

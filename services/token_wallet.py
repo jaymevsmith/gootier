@@ -183,14 +183,18 @@ def check_sufficient(db: Session, user: User, estimated_tokens: int) -> None:
         )
 
 
+SERVICE_NAME = "Gootier"
+
+
 def debit_after_success(db: Session, user: User, model_key: str, request_id: str,
-                         **usage) -> Optional[dict]:
+                        *, summary: str, **usage) -> Optional[dict]:
     """Call only after the AI/media call has already succeeded. Never raises —
     a debit failure must not undo or block a result the user already has;
     it's logged loudly instead so it can be reconciled manually."""
     try:
         wallet_id = ensure_wallet(db, user)
-        return _client().debit(wallet_id, model_key, request_id, **usage)
+        return _client().debit(wallet_id, model_key, request_id,
+                               service=SERVICE_NAME, summary=summary[:120], **usage)
     except InsufficientTokensError:
         log.error("token debit found insufficient balance after success: "
                   "user=%s model_key=%s request_id=%s", user.id, model_key, request_id)
