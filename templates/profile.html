@@ -22,7 +22,6 @@
         <h5 class="mb-0">{{ user.nickname or user.username }}</h5>
         <div class="small-meta">@{{ user.username }}</div>
         <div class="mt-3">
-          <span class="hl hl-indigo">{{ user.tier|capitalize }} plan</span>
           {% if user.is_staff() %}<span class="hl hl-purple ms-1">Staff</span>{% endif %}
         </div>
       </div>

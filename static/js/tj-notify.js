@@ -141,7 +141,10 @@
     let data = null;
     try { data = await res.json(); } catch (_) {}
     if (!res.ok) {
-      const detail = (data && data.detail) || `Request failed (${res.status})`;
+      let detail = (data && data.detail) || `Request failed (${res.status})`;
+      if (detail && typeof detail === 'object') {
+        detail = (typeof detail.message === 'string' && detail.message) || `Request failed (${res.status})`;
+      }
       // 403 quota messages — show as warning so they read clearer
       const kind = res.status === 403 ? 'warning' : 'error';
       if (opts.progress) TJ.progress.fail();

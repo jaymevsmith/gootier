@@ -290,3 +290,16 @@ def test_debit_sends_service_and_summary(db, monkeypatch):
     call = fake.debit_calls[-1]
     assert call["service"] == "Gootier" and call["summary"] == "AI video, 8s"
     assert call["units"] == 8
+
+
+@pytest.mark.parametrize("bad", [
+    "//evil.com", "https://evil.com", "/\\evil.com", "/\t/evil.com",
+    "/\n/evil.com", "/\r/evil.com", "/\x00x", "/a\x7fb", "javascript:x", "", None,
+])
+def test_safe_return_to_rejects_unsafe(bad):
+    assert token_wallet.safe_return_to(bad) is None
+
+
+@pytest.mark.parametrize("good", ["/", "/projects/42", "/ai-builder?x=1"])
+def test_safe_return_to_keeps_same_site_paths(good):
+    assert token_wallet.safe_return_to(good) == good

@@ -124,9 +124,9 @@ async def dashboard(
         MediaJob.status == "done",
         MediaJob.result_url != None,  # noqa: E711
     ).order_by(MediaJob.completed_at.desc().nullslast()).limit(8).all()
-    from services.token_wallet import balance_tokens_or_none
+    from services.token_wallet import balance_tokens_or_none, to_display
     raw_balance = balance_tokens_or_none(db, user)
-    credit_balance = None if raw_balance is None else raw_balance // 1000
+    credit_balance = None if raw_balance is None else to_display(raw_balance)
     return templates.TemplateResponse(request, "dashboard.html", _ctx(
         user,
         connections=connections,
@@ -240,7 +240,7 @@ async def studio_page(
         return RedirectResponse(url="/login", status_code=303)
     from models import MediaJob
     from services.media import tts_catalog
-    from services.token_wallet import balance_tokens_or_none
+    from services.token_wallet import balance_tokens_or_none, to_display
     clips = db.query(MediaJob).filter(
         MediaJob.user_id == user.id,
         MediaJob.kind == "video",
@@ -253,7 +253,7 @@ async def studio_page(
     raw_balance = balance_tokens_or_none(db, user)
     return templates.TemplateResponse(request, "studio.html", _ctx(
         user, clips=clips,
-        credit_balance=None if raw_balance is None else raw_balance // 1000,
+        credit_balance=None if raw_balance is None else to_display(raw_balance),
         tts_voices=tts_voices,
     ))
 

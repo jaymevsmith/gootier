@@ -185,7 +185,7 @@ function updateMediaCost() {
   document.getElementById('media-video-pick').classList.toggle('d-none', !(genVid && vidItems.length));
 
   // Token cost is enforced server-side against the real JTS balance at
-  // schedule time (see services/token_wallet.check_sufficient) — there's no
+  // schedule time (see services/token_wallet.require_tokens) — there's no
   // cheap way to mirror that exact figure client-side, so we don't show a
   // pre-flight cost/balance comparison here. A generation that can't be
   // afforded is rejected by the server with a clear "Insufficient tokens"

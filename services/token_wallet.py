@@ -118,6 +118,8 @@ def safe_return_to(value: Optional[str]) -> Optional[str]:
     """Only a same-site relative path survives ("/x", never "//x" or a scheme)."""
     if not value or not value.startswith("/") or value.startswith("//") or "\\" in value:
         return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return None
     return value
 
 

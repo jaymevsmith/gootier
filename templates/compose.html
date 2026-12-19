@@ -408,7 +408,7 @@ function imgSelectedModel() {
 
 function imgUpdateCostLine() {
   // Token cost is enforced server-side against the real JTS balance
-  // (see services/token_wallet.check_sufficient) — there's no cheap way
+  // (see services/token_wallet.require_tokens) — there's no cheap way
   // to mirror that exact figure client-side, so we don't show a number
   // here. A generation that can't be afforded is rejected by the server
   // with a clear "Insufficient tokens" message instead.
