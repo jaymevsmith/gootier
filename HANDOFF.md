@@ -1239,3 +1239,45 @@ Branch `copy/biztek-wording-2026-11-c`. Copy only, no plumbing touched.
 - **Legal must confirm** the contracting entity name. "Biztek.io" is a placeholder for the operator wording, not a confirmed legal entity.
 - Left alone: `APP_URL` default in `routes/web_routes.py` and the hostname redirect in `main.py` (functional), `jhome-tokens` element id and `onJhomeTokenBuy` (plumbing), `jhome_affiliates.py`, tests, docs, earlier HANDOFF history.
 - **Owner action (Google Cloud console, not code):** OAuth consent screen still shows App name `jhomeautomation.com` and a gmail support email; change to the product name and support@biztek.io.
+
+## Tokens only, no plans: design + plan (2026-12-19)
+
+Design only, no code. Branch `claude/tokens-only-billing-design-247369` (worktree
+`serene-bhaskara-94d80c`).
+
+- Spec (approved by the user 2026-12-19): `docs/superpowers/specs/2026-12-19-gootier-tokens-only-design.md`
+- Plan: `docs/superpowers/plans/2026-12-19-gootier-tokens-only-plan.md` (11 tasks + a Token Service PR)
+
+**Decisions (user, 2026-12-19):** delete plans outright; meter AI text, images, video,
+audio and email blasts (per recipient, proposed $1 per 1,000); social posts free; no
+monthly caps; one safety ceiling of 25K recipients per blast for everyone.
+
+**Facts found (production and origin/main, 2026-12-19):**
+- 18 accounts: 17 `trial`, 1 `gold` (the platform admin). 0 with a Stripe customer id, 0
+  with a future `subscribed_until`; no Stripe price ids on any `tier_configs` row. Nobody
+  has ever paid for a plan, so nothing to cancel, refund or convert. Query was read-only
+  via `railway ssh ... python -c` (models `User`, `TierConfig`).
+- The AI campaign builder (`/ai/generate`, MCP `draft-campaign`) **spends no tokens
+  today**; only a monthly plan quota limits it.
+- `check_sufficient` fails CLOSED on an unknown balance (raises to a 500) and returns a
+  string 402. House rule is fail open + the `purchase_url` body.
+- No token badge and no client 402 interceptor on main. A `token-guard.js` exists only on
+  the unmerged commit `6cd5c89` on this branch.
+- Backoffice wallet sharing works: Token Service has `shares_customer_balance` ON for
+  `gootier`; trial and purchases land in the shared `purchased` pool; one trial per
+  person (`group_has_trial`, `void_duplicate_trial`). Gap: `/internal/mcp/*` passes
+  `link_wallet=False`, so an older local account first reached by MCP stays ungrouped;
+  the plan's metered MCP routes fix that.
+
+**Traps:**
+- This branch is 68 commits behind `origin/main` and carries 5 old unmerged commits
+  (`6cd5c89` auth-kit restyle + 4 STATUS.md commits). Do not build on it: the plan's Task 0
+  branches `feat/tokens-only` from `origin/main` and cherry-picks only the docs commits.
+  HANDOFF.md and STATUS.md in the docs commit were taken from `origin/main` first, so they
+  cherry-pick cleanly.
+- `services/media.estimate_tokens` still converts at unit version 1; the Token Service
+  switched units on 2026-12-02, so pre-flight estimates under-shoot. Left as a follow-up.
+
+**Open:** build (separate Sonnet session), the Token Service rate PR
+(`gootier-email-recipient`), and telling the MCP Server design session
+(`local_ece2b9da-1542-4f3f-95cc-116c6bd4c861`) when billing is live.
