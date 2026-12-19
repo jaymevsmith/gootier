@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from display import format_tokens
 from models import User
 from services.jts_client import InsufficientTokensError, JTSClient, JTSError
 
@@ -108,6 +109,60 @@ def balance_tokens_or_none(db: Session, user: User) -> Optional[int]:
         log.warning("token balance unavailable for display (non-JTS error): user=%s",
                     user.id, exc_info=True)
         return None
+
+
+def to_display(raw_tokens: int) -> int:
+    """Same conversion the Token Service's balance_display uses."""
+    return round(raw_tokens / 1000)
+
+
+def safe_return_to(value: Optional[str]) -> Optional[str]:
+    """Only a same-site relative path survives ("/x", never "//x" or a scheme)."""
+    if not value or not value.startswith("/") or value.startswith("//") or "\\" in value:
+        return None
+    return value
+
+
+def wallet_status_or_none(db: Session, user: User) -> Optional[dict]:
+    """One POST /wallets: ensures the wallet, applies customer_ref grouping
+    (shared Backoffice wallet), returns balances. None = unknown (Token
+    Service unreachable or erroring) -- never 'zero'."""
+    try:
+        st = _client().wallet_status(str(user.id), email=user.email,
+                                     customer_ref=user.jhome_sub)
+    except Exception:
+        log.warning("wallet status unavailable: user=%s", user.id, exc_info=True)
+        return None
+    if user.jts_wallet_id is None:
+        user.jts_wallet_id = st["wallet_id"]
+        db.commit()
+    return st
+
+
+def require_tokens(db: Session, user: User, estimated_tokens: int, *,
+                   return_to: Optional[str], purchase_url: Optional[str] = None) -> None:
+    """Pre-flight spend gate (house rule). Raises 402 ONLY on a definite
+    shortfall; an unknown balance lets the work proceed (fail open)."""
+    st = wallet_status_or_none(db, user)
+    if st is None or st.get("balance_tokens") is None:
+        return
+    if st["balance_tokens"] >= estimated_tokens:
+        return
+    have = st.get("balance_display")
+    if have is None:
+        have = to_display(st["balance_tokens"])
+    need = to_display(estimated_tokens)
+    detail = {
+        "error": "insufficient_tokens",
+        "purchase_url": purchase_url or "/billing",
+        "balance_display": have,
+        "required_display": need,
+        "message": f"This needs about {format_tokens(need)} tokens; you have {format_tokens(have)}.",
+    }
+    rt = safe_return_to(return_to)
+    if rt:
+        detail["return_to"] = rt
+    raise HTTPException(status_code=402, detail=detail)
 
 
 def check_sufficient(db: Session, user: User, estimated_tokens: int) -> None:

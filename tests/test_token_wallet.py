@@ -21,6 +21,13 @@ class FakeJTSClient:
             raise self.raise_on_ensure_wallet
         return 999
 
+    def wallet_status(self, external_user_id, email="", customer_ref=None):
+        self.ensure_wallet_calls.append((external_user_id, customer_ref))
+        if self.raise_on_ensure_wallet is not None:
+            raise self.raise_on_ensure_wallet
+        return {"wallet_id": 999, "balance_tokens": self.balance,
+                "balance_display": round(self.balance / 1000)}
+
     def get_balance(self, wallet_id):
         return self.balance
 
@@ -228,3 +235,64 @@ def test_debit_after_success_never_raises_when_ensure_wallet_fails(db, monkeypat
     )
 
     assert result is None
+
+
+def test_require_tokens_passes_when_enough(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=500_000))
+    token_wallet.require_tokens(db, _user(db), 100_000, return_to="/ai-builder")
+
+
+def test_require_tokens_402_house_body_on_definite_shortfall(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=120_000))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 500_000, return_to="/ai-builder")
+    assert exc.value.status_code == 402
+    d = exc.value.detail
+    assert d["error"] == "insufficient_tokens"
+    assert d["purchase_url"] == "/billing"
+    assert d["balance_display"] == 120 and d["required_display"] == 500
+    assert d["return_to"] == "/ai-builder"
+    assert d["message"] == "This needs about 500 tokens; you have 120."
+
+
+def test_require_tokens_fails_open_when_token_service_down(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client",
+                        lambda: FakeJTSClient(raise_on_ensure_wallet=JTSError("down")))
+    token_wallet.require_tokens(db, _user(db), 10**12, return_to="/x")  # no raise
+
+
+def test_require_tokens_fails_open_on_transport_error(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client",
+                        lambda: FakeJTSClient(raise_on_ensure_wallet=RuntimeError("dns")))
+    token_wallet.require_tokens(db, _user(db), 10**12, return_to="/x")
+
+
+@pytest.mark.parametrize("bad", ["https://evil.com", "//evil.com", "javascript:x", "", None])
+def test_require_tokens_drops_unsafe_return_to(db, monkeypatch, bad):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=0))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 1000, return_to=bad)
+    assert "return_to" not in exc.value.detail
+
+
+def test_require_tokens_message_is_compact(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=1_500_000))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 20_000_000, return_to="/x")
+    assert exc.value.detail["message"] == "This needs about 20K tokens; you have 1.5K."
+
+
+def test_require_tokens_uses_given_purchase_url(db, monkeypatch):
+    monkeypatch.setattr(token_wallet, "_client", lambda: FakeJTSClient(balance=0))
+    with pytest.raises(HTTPException) as exc:
+        token_wallet.require_tokens(db, _user(db), 1000, return_to=None,
+                                    purchase_url="https://backoffice.example/billing")
+    assert exc.value.detail["purchase_url"] == "https://backoffice.example/billing"
+
+
+def test_wallet_status_or_none_links_customer_ref(db, monkeypatch):
+    fake = FakeJTSClient()
+    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
+    u = _user(db); u.jhome_sub = "sub-9"; db.commit()
+    token_wallet.wallet_status_or_none(db, u)
+    assert fake.ensure_wallet_calls[-1] == (str(u.id), "sub-9")
