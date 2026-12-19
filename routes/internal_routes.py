@@ -349,14 +349,10 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
         raise HTTPException(status_code=403,
                             detail={"error": "plan_upgrade_required",
                                     "message": "Requires permission: marketing.email_blast"})
-    try:
-        check_and_raise(db, user, "blasts_per_month")
-    except HTTPException as exc:
-        _raise_quota_error(exc, "blasts_quota_exceeded")
-    try:
-        check_per_call(db, user, "blast_recipients", len(req.recipients))
-    except HTTPException as exc:
-        _raise_quota_error(exc, "recipient_cap_exceeded")
+    from services.blast_billing import check_cap, debit_sent, estimate_tokens_for
+    check_cap(db, len(req.recipients))
+    token_wallet.require_tokens(db, user, estimate_tokens_for(len(req.recipients)),
+                                return_to=None)
 
     blast = EmailBlast(
         user_id=user.id,
@@ -378,6 +374,7 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
         blast.status = ("sent" if failed == 0 and sent > 0
                         else "partial" if sent > 0 else "failed")
         db.commit()
+        debit_sent(db, user, blast_id=blast.id, sent=sent)
 
     log_action(db, user, "CREATE", "EmailBlast", str(blast.id), detail="via MCP")
     return {"id": blast.id, "status": blast.status}

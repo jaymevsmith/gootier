@@ -5,7 +5,8 @@ from datetime import datetime, timedelta
 from typing import List
 
 from database import SessionLocal
-from models import EmailBlast, MediaJob, SocialConnection, SocialPost
+from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
+from services.blast_billing import debit_sent
 from services.email_utils import send_blast_email
 from services.handoff import reap_expired_tokens
 from services.social_publish import publish_to_connections
@@ -98,6 +99,9 @@ def _process_due_blasts() -> None:
             else:
                 blast.status = "failed"
             db.commit()
+            owner = db.get(User, blast.user_id)
+            if owner is not None:
+                debit_sent(db, owner, blast_id=blast.id, sent=sent)
     finally:
         db.close()
 

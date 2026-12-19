@@ -374,6 +374,7 @@ KNOWN_ENV_KEYS = [
     ("STRIPE_SECRET_KEY",      "billing", True,  False, "Stripe API secret key (server-side)."),
     ("STRIPE_PUBLISHABLE_KEY", "billing", False, False, "Stripe publishable key (safe for client-side)."),
     ("STRIPE_WEBHOOK_SECRET",  "billing", True,  False, "Stripe webhook signing secret for /webhooks/stripe."),
+    ("MAX_BLAST_RECIPIENTS",  "billing", False, False, "Safety ceiling on recipients in one email blast. Same for everyone; not a plan limit."),
     ("STRIPE_PRICE_BRONZE",    "billing", False, False, "Stripe Price ID for the Bronze tier."),
     ("STRIPE_PRICE_SILVER",    "billing", False, False, "Stripe Price ID for the Silver tier."),
     ("STRIPE_PRICE_GOLD",      "billing", False, False, "Stripe Price ID for the Gold tier."),

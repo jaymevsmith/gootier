@@ -429,8 +429,10 @@ async def create_blast(
     user: User = Depends(require_perm("marketing.email_blast")),
     db: Session = Depends(get_db),
 ):
-    check_and_raise(db, user, "blasts_per_month")
-    check_per_call(db, user, "blast_recipients", len(payload.recipients))
+    from services.blast_billing import check_cap, debit_sent, estimate_tokens_for
+    from services.token_wallet import require_tokens
+    check_cap(db, len(payload.recipients))
+    require_tokens(db, user, estimate_tokens_for(len(payload.recipients)), return_to="/blasts")
 
     blast = EmailBlast(
         user_id=user.id,
@@ -453,6 +455,7 @@ async def create_blast(
         blast.status = ("sent" if failed == 0 and sent > 0
                         else "partial" if sent > 0 else "failed")
         db.commit()
+        debit_sent(db, user, blast_id=blast.id, sent=sent)
 
     log_action(db, user, "CREATE", "EmailBlast", str(blast.id))
     return {"id": blast.id, "status": blast.status}
@@ -515,22 +518,16 @@ async def ai_schedule(
             raise HTTPException(status_code=400, detail="One or more connections invalid")
 
     if needs_email:
-        if not user.perm("marketing.email_blast"):
-            raise HTTPException(
-                status_code=403,
-                detail="Email blasts require a paid plan — upgrade to schedule them.",
-            )
         if not payload.recipients:
             raise HTTPException(status_code=400, detail="Add at least one recipient for email blasts")
-        check_per_call(db, user, "blast_recipients", len(payload.recipients))
+        from services.blast_billing import check_cap
+        check_cap(db, len(payload.recipients))
 
     # Pre-flight monthly quotas: we'll create N posts and M blasts in one shot.
     new_posts = sum(1 for i in payload.items if i.kind == "social_post")
     new_blasts = sum(1 for i in payload.items if i.kind == "email_blast")
     if new_posts:
         check_and_raise(db, user, "posts_per_month", increment=new_posts)
-    if new_blasts:
-        check_and_raise(db, user, "blasts_per_month", increment=new_blasts)
 
     conn_csv = ",".join(str(c.id) for c in owned)
     recipients_block = "\n".join(payload.recipients)
@@ -579,9 +576,12 @@ async def ai_schedule(
         from services.media import billed_video_seconds, estimate_tokens
         video_units = billed_video_seconds(video_model["endpoint"], 5)  # matches _enqueue_media_job's video default
         total_estimated_tokens += estimate_tokens(video_model["key"], units=video_units) * vid_jobs_wanted
+    if new_blasts:
+        from services.blast_billing import estimate_tokens_for
+        total_estimated_tokens += estimate_tokens_for(len(payload.recipients)) * new_blasts
     if total_estimated_tokens > 0:
-        from services.token_wallet import check_sufficient
-        check_sufficient(db, user, total_estimated_tokens)
+        from services.token_wallet import require_tokens
+        require_tokens(db, user, total_estimated_tokens, return_to="/ai-builder")
 
     created_posts = 0
     created_blasts = 0
@@ -670,7 +670,7 @@ async def _enqueue_media_job(db, user, *, kind: str, model: dict, prompt: str,
     from models import MediaJob
     import secrets as _py_secrets
     from services.media import billed_video_seconds, estimate_tokens
-    from services.token_wallet import check_sufficient
+    from services.token_wallet import require_tokens
 
     # Video here always uses build_video_payload's default 5s (no duration
     # is plumbed through the AI-campaign flow yet) — keep the pre-flight
@@ -681,7 +681,7 @@ async def _enqueue_media_job(db, user, *, kind: str, model: dict, prompt: str,
         units = billed_video_seconds(model["endpoint"], duration_seconds)
     else:
         units = 1
-    check_sufficient(db, user, estimate_tokens(model["key"], units=units))
+    require_tokens(db, user, estimate_tokens(model["key"], units=units), return_to="/ai-builder")
 
     webhook_token = _py_secrets.token_urlsafe(24)
     job = MediaJob(

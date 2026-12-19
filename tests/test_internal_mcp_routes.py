@@ -280,8 +280,10 @@ def test_schedule_email_blast_sends_immediately_when_unscheduled(mock_send, clie
 def test_schedule_email_blast_enforces_the_recipient_cap(client, monkeypatch):
     c, TestingSession = client
     _configure(monkeypatch)
+    monkeypatch.setattr("services.blast_billing.get_env",
+                        lambda k, d="", db=None: "1" if k == "MAX_BLAST_RECIPIENTS" else d)
     s = TestingSession()
-    _seed_bronze_tier(s, blast_recipients=1)
+    _seed_bronze_tier(s)
     owner = User(username="jane", email="jane@example.com", hashed_password="x",
                 role="client", tier="bronze", jhome_sub="sub-eb2")
     s.add(owner)
@@ -295,8 +297,8 @@ def test_schedule_email_blast_enforces_the_recipient_cap(client, monkeypatch):
              "recipients": ["a@x.com", "b@x.com"]},
         headers={"X-Internal-Key": "test-mcp-key"},
     )
-    assert resp.status_code == 403
-    assert resp.json()["detail"]["error"] == "recipient_cap_exceeded"
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["error"] == "too_many_recipients"
 
 
 def test_schedule_email_blast_refuses_a_trial_tier_caller(client, monkeypatch):
@@ -460,3 +462,35 @@ def test_draft_campaign_with_no_tokens_is_402(client, monkeypatch):
     assert resp.status_code == 402
     assert resp.json()["detail"]["error"] == "insufficient_tokens"
     assert called == [] and fake.debit_calls == []
+
+
+def test_schedule_email_blast_debits_units_sent(client, monkeypatch):
+    c, TestingSession = client
+    _configure(monkeypatch)
+    _jane(TestingSession)
+    fake = _FakeWalletClient(10_000_000)
+    monkeypatch.setattr("services.token_wallet._client", lambda: fake)
+    monkeypatch.setattr("routes.internal_routes.send_blast_email", lambda s, b, r: (2, 0))
+
+    resp = c.post("/internal/mcp/schedule-email-blast",
+                  json={"email": "jane@example.com", "jhome_sub": "sub-dc", "email_verified": True,
+                        "subject": "Hi", "body_html": "<p>hi</p>",
+                        "recipients": ["a@x.com", "b@x.com"]},
+                  headers={"X-Internal-Key": "test-mcp-key"})
+    assert resp.status_code == 200
+    (d,) = fake.debit_calls
+    assert d["units"] == 2 and d["summary"] == "Email blast, 2 recipients"
+
+
+def test_schedule_email_blast_with_no_tokens_is_402(client, monkeypatch):
+    c, TestingSession = client
+    _configure(monkeypatch)
+    _jane(TestingSession)
+    fake = _FakeWalletClient(0)
+    monkeypatch.setattr("services.token_wallet._client", lambda: fake)
+    resp = c.post("/internal/mcp/schedule-email-blast",
+                  json={"email": "jane@example.com", "jhome_sub": "sub-dc", "email_verified": True,
+                        "subject": "Hi", "body_html": "<p>hi</p>", "recipients": ["a@x.com"]},
+                  headers={"X-Internal-Key": "test-mcp-key"})
+    assert resp.status_code == 402
+    assert resp.json()["detail"]["error"] == "insufficient_tokens"

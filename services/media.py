@@ -115,6 +115,7 @@ JTS_RATE_KEY = {
     "veo-3.1-fast":     "fal-veo-3.1-fast",
     "eleven-turbo":     "fal-elevenlabs-tts-turbo",
     "stable-audio":     "fal-stable-audio-music",
+    "email-recipient":  "gootier-email-recipient",
 }
 
 # Real USD price per unit, mirrored from the same script — used only for the
@@ -130,6 +131,7 @@ JTS_PRICE_PER_UNIT_USD = {
     "veo-3.1-fast":     0.15,
     "eleven-turbo":     0.00005,
     "stable-audio":     0.00125,
+    "email-recipient":  0.001,
 }
 
 

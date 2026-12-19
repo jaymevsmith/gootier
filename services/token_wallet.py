@@ -95,10 +95,8 @@ def balance_tokens_or_none(db: Session, user: User) -> Optional[int]:
     non-JTSError transport failures (httpx connect/read errors are not JTSError
     subclasses, and a host that stops answering entirely raises those).
 
-    Deliberately NOT used by check_sufficient. Failing open on a label is not
-    the same decision as failing open on an authorization: a balance we cannot
-    read is not a balance we may authorize a charge against, so the spend gate
-    keeps raising.
+    The spend gate (require_tokens) makes the same fail-open choice, but raises
+    402 on a definite shortfall.
     """
     try:
         return balance_tokens(db, user)
@@ -163,24 +161,6 @@ def require_tokens(db: Session, user: User, estimated_tokens: int, *,
     if rt:
         detail["return_to"] = rt
     raise HTTPException(status_code=402, detail=detail)
-
-
-def check_sufficient(db: Session, user: User, estimated_tokens: int) -> None:
-    """Soft pre-flight gate — not atomic, purely UX (see design doc 'Debit timing').
-    Raises 402 if the current balance clearly can't cover the estimate."""
-    current = balance_tokens(db, user)
-    if current < estimated_tokens:
-        # get_balance() only returns the raw token count today (by design, from
-        # an earlier approved task) — no `_display` field is available here to
-        # render instead. Per JTS's own integration doc, dividing by 1000 and
-        # rounding is the documented fallback for a response shape that doesn't
-        # carry a `_display` field yet; this isn't a "recompute instead of
-        # rendering `_display`" oversight.
-        raise HTTPException(
-            status_code=402,
-            detail=f"Insufficient tokens: you have {current // 1000}, this needs "
-                   f"about {estimated_tokens // 1000}. Top up at /billing.",
-        )
 
 
 SERVICE_NAME = "Gootier"

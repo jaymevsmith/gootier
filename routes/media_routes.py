@@ -204,7 +204,7 @@ async def media_catalog(user: User = Depends(get_current_user), db: Session = De
     usage (real fal duration, real Anthropic tokens, etc.) through the Jhome
     Token Service, not a flat per-model number, so there's no single accurate
     figure to show per model. Affordability is enforced server-side at
-    submit time (see services/token_wallet.check_sufficient) — the client
+    submit time (see services/token_wallet.require_tokens) — the client
     doesn't do a pre-flight cost comparison.
     """
     raw_balance = balance_tokens_or_none(db, user)
@@ -286,8 +286,8 @@ async def create_image_job(
         )
 
     from services.media import estimate_tokens
-    from services.token_wallet import check_sufficient
-    check_sufficient(db, user, estimate_tokens(model["key"]))
+    from services.token_wallet import require_tokens
+    require_tokens(db, user, estimate_tokens(model["key"]), return_to="/compose")
 
     webhook_token = py_secrets.token_urlsafe(24)
     job = MediaJob(
@@ -615,8 +615,9 @@ async def create_compose_job(
 
     if narration_chars:
         from services.media import estimate_tokens
-        from services.token_wallet import check_sufficient
-        check_sufficient(db, user, estimate_tokens("eleven-turbo", units=narration_chars))
+        from services.token_wallet import require_tokens
+        require_tokens(db, user, estimate_tokens("eleven-turbo", units=narration_chars),
+                       return_to="/studio")
 
     job = MediaJob(
         user_id=user.id,
@@ -796,11 +797,11 @@ async def compose_ai_plan(
         "prompt": (c.prompt or "")[:200],
     } for i, c in enumerate(ordered_clips)]
 
-    from services.token_wallet import check_sufficient, debit_after_success
+    from services.token_wallet import require_tokens, debit_after_success
     # Conservative pre-flight estimate: ~2000 input + 2048 max output tokens
     # at anthropic-sonnet-5 blended pricing ($3/$15 per 1M). Real debit below
     # always uses the actual reported usage, never this estimate.
-    check_sufficient(db, user, estimated_tokens=40_000)
+    require_tokens(db, user, 40_000, return_to="/studio")
 
     # 2) Call Sonnet for the plan.
     from services.ai_generator import DEFAULT_MODEL_RATE_KEY, plan_video_compose
@@ -939,8 +940,9 @@ async def create_music_job(
     """
     import asyncio as _asyncio
     from services.media import estimate_tokens
-    from services.token_wallet import check_sufficient
-    check_sufficient(db, user, estimate_tokens("stable-audio", units=payload.seconds))
+    from services.token_wallet import require_tokens
+    require_tokens(db, user, estimate_tokens("stable-audio", units=payload.seconds),
+                   return_to="/studio")
     job = MediaJob(
         user_id=user.id,
         kind="audio",
@@ -1020,10 +1022,11 @@ async def create_video_job(
         raise HTTPException(status_code=400, detail="Reference asset not found or not yours.")
 
     from services.media import billed_video_seconds, estimate_tokens
-    from services.token_wallet import check_sufficient
-    check_sufficient(
+    from services.token_wallet import require_tokens
+    require_tokens(
         db, user,
         estimate_tokens(model["key"], units=billed_video_seconds(model["endpoint"], payload.duration_seconds)),
+        return_to="/compose",
     )
 
     webhook_token = py_secrets.token_urlsafe(24)

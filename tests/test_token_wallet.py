@@ -138,24 +138,6 @@ def test_link_wallet_to_customer_caches_the_id_when_there_is_none_yet(db, monkey
     assert user.jts_wallet_id == 999
 
 
-def test_check_sufficient_raises_402_when_estimate_exceeds_balance(db, monkeypatch):
-    fake = FakeJTSClient(balance=1000)
-    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
-    user = _user(db)
-
-    with pytest.raises(HTTPException) as exc_info:
-        token_wallet.check_sufficient(db, user, estimated_tokens=5000)
-    assert exc_info.value.status_code == 402
-
-
-def test_check_sufficient_passes_when_balance_covers_estimate(db, monkeypatch):
-    fake = FakeJTSClient(balance=2_000_000)
-    monkeypatch.setattr(token_wallet, "_client", lambda: fake)
-    user = _user(db)
-
-    token_wallet.check_sufficient(db, user, estimated_tokens=5000)  # should not raise
-
-
 def test_debit_after_success_passes_through_usage_and_request_id(db, monkeypatch):
     fake = FakeJTSClient()
     monkeypatch.setattr(token_wallet, "_client", lambda: fake)
