@@ -77,3 +77,18 @@ def test_plan_video_compose_attaches_usage_on_fenced_json(monkeypatch):
     assert result["_usage"] == {"input_tokens": 50, "output_tokens": 75}
     result.pop("_usage")  # must not raise KeyError
     assert result["narrative"] == "A test narrative."
+
+
+def test_generate_campaign_returns_usage(monkeypatch):
+    fake_response = _FakeResponse('{"items": []}', input_tokens=1200, output_tokens=800)
+    monkeypatch.setattr(ai_generator, "_client", lambda: _FakeClient(fake_response))
+    out = ai_generator.generate_campaign(plan="a plan with words", count=1)
+    assert out["_usage"] == {"input_tokens": 1200, "output_tokens": 800}
+    assert out["items"] == []
+
+
+def test_generate_campaign_returns_usage_on_fenced_json(monkeypatch):
+    fake_response = _FakeResponse('```json\n{"items": [{}]}\n```', input_tokens=5, output_tokens=6)
+    monkeypatch.setattr(ai_generator, "_client", lambda: _FakeClient(fake_response))
+    out = ai_generator.generate_campaign(plan="a plan with words", count=1)
+    assert out["_usage"] == {"input_tokens": 5, "output_tokens": 6}

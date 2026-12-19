@@ -348,27 +348,6 @@ def test_draft_campaign_returns_the_generated_items(mock_generate, client, monke
     assert resp.json() == {"items": [{"kind": "social_post", "content": "Buy now"}]}
 
 
-def test_draft_campaign_enforces_the_monthly_quota(client, monkeypatch):
-    c, TestingSession = client
-    _configure(monkeypatch)
-    s = TestingSession()
-    _seed_bronze_tier(s, ai_generations_per_month=0)
-    owner = User(username="jane", email="jane@example.com", hashed_password="x",
-                role="client", tier="bronze", jhome_sub="sub-dc2")
-    s.add(owner)
-    s.commit()
-    s.close()
-
-    resp = c.post(
-        "/internal/mcp/draft-campaign",
-        json={"email": "jane@example.com", "jhome_sub": "sub-dc2", "email_verified": True,
-             "plan": "A brand new coffee shop opening downtown next month."},
-        headers={"X-Internal-Key": "test-mcp-key"},
-    )
-    assert resp.status_code == 403
-    assert resp.json()["detail"]["error"] == "ai_generations_quota_exceeded"
-
-
 def test_mcp_routes_never_link_the_wallet(client, monkeypatch):
     """The design spec is explicit: none of the 5 /internal/mcp/* routes
     bill Jhome tokens this slice, so none of them should link the wallet --
@@ -413,3 +392,71 @@ def test_schedule_email_blast_rejects_an_empty_recipient_list(client, monkeypatc
     )
     assert resp.status_code == 400
     assert resp.json()["detail"]["error"] == "invalid_recipients"
+
+
+# ---- draft-campaign metering ----
+
+def _draft_body():
+    return {"email": "jane@example.com", "jhome_sub": "sub-dc", "email_verified": True,
+            "plan": "a marketing plan with enough words", "count": 5}
+
+
+def _jane(TestingSession):
+    s = TestingSession()
+    _seed_bronze_tier(s)
+    s.add(User(username="jane", email="jane@example.com", hashed_password="x",
+               role="client", tier="bronze", jhome_sub="sub-dc"))
+    s.commit()
+    s.close()
+
+
+class _FakeWalletClient:
+    def __init__(self, balance):
+        self.balance = balance
+        self.debit_calls = []
+
+    def wallet_status(self, external_user_id, email="", customer_ref=None):
+        return {"wallet_id": 5, "balance_tokens": self.balance,
+                "balance_display": round(self.balance / 1000)}
+
+    def ensure_wallet(self, external_user_id, email="", customer_ref=None):
+        return 5
+
+    def debit(self, wallet_id, model_key, request_id, **kw):
+        self.debit_calls.append({"model_key": model_key, **kw})
+        return {}
+
+
+def test_draft_campaign_debits_once_with_summary(client, monkeypatch):
+    c, TestingSession = client
+    _configure(monkeypatch)
+    _jane(TestingSession)
+    fake = _FakeWalletClient(2_000_000)
+    monkeypatch.setattr("services.token_wallet._client", lambda: fake)
+    monkeypatch.setattr("routes.internal_routes.generate_campaign", lambda **kw: {
+        "items": [{}] * 5, "_usage": {"input_tokens": 10, "output_tokens": 20}})
+
+    resp = c.post("/internal/mcp/draft-campaign", json=_draft_body(),
+                  headers={"X-Internal-Key": "test-mcp-key"})
+    assert resp.status_code == 200
+    assert "_usage" not in resp.json()
+    (d,) = fake.debit_calls
+    assert d["summary"] == "AI campaign draft, 5 items"
+    assert d["input_tokens"] == 10 and d["output_tokens"] == 20
+
+
+def test_draft_campaign_with_no_tokens_is_402(client, monkeypatch):
+    c, TestingSession = client
+    _configure(monkeypatch)
+    _jane(TestingSession)
+    fake = _FakeWalletClient(0)
+    monkeypatch.setattr("services.token_wallet._client", lambda: fake)
+    called = []
+    monkeypatch.setattr("routes.internal_routes.generate_campaign",
+                        lambda **kw: called.append(1) or {})
+
+    resp = c.post("/internal/mcp/draft-campaign", json=_draft_body(),
+                  headers={"X-Internal-Key": "test-mcp-key"})
+    assert resp.status_code == 402
+    assert resp.json()["detail"]["error"] == "insufficient_tokens"
+    assert called == [] and fake.debit_calls == []

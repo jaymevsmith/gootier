@@ -400,10 +400,8 @@ def mcp_draft_campaign(req: DraftCampaignRequest, response: Response,
         raise HTTPException(status_code=403,
                             detail={"error": "plan_upgrade_required",
                                     "message": "Requires permission: marketing.ai_generate"})
-    try:
-        check_and_raise(db, user, "ai_generations_per_month")
-    except HTTPException as exc:
-        _raise_quota_error(exc, "ai_generations_quota_exceeded")
+    from services.ai_generator import DEFAULT_MODEL_RATE_KEY
+    token_wallet.require_tokens(db, user, 40_000, return_to=None)
 
     try:
         result = generate_campaign(plan=req.plan, schedule=req.schedule,
@@ -420,8 +418,14 @@ def mcp_draft_campaign(req: DraftCampaignRequest, response: Response,
                             detail={"error": "ai_generation_failed",
                                     "message": "AI generation failed, please try again."})
 
+    usage = result.pop("_usage", None) or {}
+    n = len((result or {}).get("items", []))
+    token_wallet.debit_after_success(
+        db, user, DEFAULT_MODEL_RATE_KEY,
+        f"gootier-aicampaign-{secrets.token_urlsafe(12)}",
+        summary=f"AI campaign draft, {n} items", **usage)
     log_action(db, user, "AI_GENERATE", "Campaign",
-              detail=f"Generated {len((result or {}).get('items', []))} item(s) via MCP")
+              detail=f"Generated {n} item(s) via MCP")
     return result
 
 

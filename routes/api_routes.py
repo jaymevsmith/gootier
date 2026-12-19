@@ -1,4 +1,5 @@
 import logging
+import secrets
 from datetime import datetime
 from typing import List, Optional
 
@@ -25,6 +26,9 @@ from services.social_publish import publish_to_connections
 logger = logging.getLogger("gootier.api")
 
 router = APIRouter(prefix="/api")
+
+# Conservative pre-flight for one campaign draft (same as compose_ai_plan).
+CAMPAIGN_ESTIMATE_TOKENS = 40_000
 
 
 # ------------------------------ Schemas ------------------------------ #
@@ -462,7 +466,9 @@ async def ai_generate(
     user: User = Depends(require_perm("marketing.ai_generate")),
     db: Session = Depends(get_db),
 ):
-    check_and_raise(db, user, "ai_generations_per_month")
+    from services.token_wallet import require_tokens, debit_after_success
+    from services.ai_generator import DEFAULT_MODEL_RATE_KEY
+    require_tokens(db, user, CAMPAIGN_ESTIMATE_TOKENS, return_to="/ai-builder")
     try:
         result = generate_campaign(
             plan=payload.plan,
@@ -470,10 +476,15 @@ async def ai_generate(
             count=payload.count,
             channels=payload.channels,
         )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"AI generation failed: {e}")
-    log_action(db, user, "AI_GENERATE", "Campaign",
-               detail=f"Generated {len((result or {}).get('items', []))} item(s)")
+    except Exception:
+        logger.exception("ai generate failed for user %s", user.id)
+        raise HTTPException(status_code=502, detail="AI generation failed, please try again.")
+    usage = result.pop("_usage", None) or {}
+    n = len((result or {}).get("items", []))
+    debit_after_success(db, user, DEFAULT_MODEL_RATE_KEY,
+                        f"gootier-aicampaign-{secrets.token_urlsafe(12)}",
+                        summary=f"AI campaign draft, {n} items", **usage)
+    log_action(db, user, "AI_GENERATE", "Campaign", detail=f"Generated {n} item(s)")
     return result
 
 

@@ -803,7 +803,7 @@ async def compose_ai_plan(
     check_sufficient(db, user, estimated_tokens=40_000)
 
     # 2) Call Sonnet for the plan.
-    from services.ai_generator import plan_video_compose
+    from services.ai_generator import DEFAULT_MODEL_RATE_KEY, plan_video_compose
     try:
         result = plan_video_compose(
             brief=payload.brief,
@@ -818,7 +818,7 @@ async def compose_ai_plan(
     usage = result.pop("_usage")
     plan = result
     debit_after_success(
-        db, user, model_key="anthropic-sonnet-5",
+        db, user, model_key=DEFAULT_MODEL_RATE_KEY,
         request_id=f"gootier-aiplan-{py_secrets.token_urlsafe(12)}",
         input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
         summary="AI video plan",

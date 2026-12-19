@@ -6,6 +6,10 @@ from anthropic import Anthropic
 from services.env_config import get_env
 
 DEFAULT_MODEL = "claude-sonnet-4-5"
+# Token Service rate key for DEFAULT_MODEL. Must name the model actually called.
+# NOTE: the rate card (Token Service origin/main) has no key for claude-sonnet-4-5;
+# kept as the plan's constant, to be reconciled with the rate card (see HANDOFF).
+DEFAULT_MODEL_RATE_KEY = "anthropic-sonnet-5"
 
 _SYSTEM_PROMPT = """You are a marketing campaign generator for the Gootier platform.
 
@@ -186,11 +190,14 @@ def generate_campaign(plan: str, schedule: str = "", count: int = 5,
     )
 
     text = "".join(block.text for block in response.content if block.type == "text").strip()
+    usage = {"input_tokens": response.usage.input_tokens,
+             "output_tokens": response.usage.output_tokens}
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
         # Strip markdown fences if model added them despite instructions
         cleaned = text.strip("`")
         if cleaned.startswith("json"):
             cleaned = cleaned[4:].strip()
-        return json.loads(cleaned)
+        parsed = json.loads(cleaned)
+    return {**parsed, "_usage": usage}
