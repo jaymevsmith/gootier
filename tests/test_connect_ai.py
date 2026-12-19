@@ -19,7 +19,6 @@ MCP = "https://mcp.test"
 def env(monkeypatch):
     values = {"GOOTIER_MCP_URL": MCP, "GOOTIER_HANDOFF_KEY": "k"}
     getter = lambda key, default="", **kw: values.get(key, default)  # noqa: E731
-    monkeypatch.setattr("routes.web_routes.get_env", getter)
     monkeypatch.setattr("services.env_config.get_env", getter)
     return values
 
@@ -147,3 +146,38 @@ def test_links_hidden_when_unconfigured(make_client, env, missing):
     env[missing] = ""
     c, _ = make_client()
     assert "/connect-ai" not in c.get("/profile").text
+
+
+@pytest.mark.parametrize("url", ["http://mcp.test", "ftp://mcp.test", "mcp.test"])
+def test_non_https_url_is_treated_as_unconfigured(make_client, env, url):
+    env["GOOTIER_MCP_URL"] = url
+    c, _ = make_client()
+    assert "/connect-ai" not in c.get("/profile").text
+    r = c.get("/connect-ai", follow_redirects=False)
+    assert "isn't available right now" in _flash(r)
+
+
+def test_trailing_slash_and_long_message(make_client, env, monkeypatch):
+    env["GOOTIER_MCP_URL"] = MCP + "/"
+
+    async def fake(url, key, body):
+        assert url == f"{MCP}/internal/handoff"
+        return 200, {"consume_url": f"{MCP}/enter?t=x"}
+    monkeypatch.setattr(web_routes, "_post_handoff", fake)
+    c, _ = make_client()
+    assert c.get("/connect-ai", follow_redirects=False).headers["location"] == f"{MCP}/enter?t=x"
+
+    async def long(*a):
+        return 403, {"detail": {"message": "x" * 5000}}
+    monkeypatch.setattr(web_routes, "_post_handoff", long)
+    r = c.get("/connect-ai", follow_redirects=False)
+    assert len(_flash(r)) < 600
+
+
+@pytest.mark.parametrize("payload", [{}, {"consume_url": 5}, {"detail": {"message": 7}}])
+def test_odd_bodies_fall_back_to_generic(make_client, env, monkeypatch, payload):
+    async def fake(*a):
+        return 200, payload
+    monkeypatch.setattr(web_routes, "_post_handoff", fake)
+    c, _ = make_client()
+    assert "isn't available right now" in _flash(c.get("/connect-ai", follow_redirects=False))

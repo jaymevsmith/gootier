@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from auth import get_current_user_optional
 from database import get_db
-from display import install_filters
+from display import connect_ai_config, install_filters
 from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
 from services.env_config import get_env
 from services.flash import set_flash
@@ -416,8 +416,7 @@ async def connect_ai(user: User = Depends(get_current_user_optional)):
     2026-12-19-gootier-tools-in-mcp-server-design.md, Piece 2)."""
     if not user:
         return RedirectResponse(url="/login", status_code=303)
-    base = get_env("GOOTIER_MCP_URL", "").strip().rstrip("/")
-    key = get_env("GOOTIER_HANDOFF_KEY", "").strip()
+    base, key = connect_ai_config()
     back = RedirectResponse(url="/profile", status_code=303)
     if not base or not key:
         set_flash(back, "error", _AI_UNAVAILABLE)
@@ -435,5 +434,5 @@ async def connect_ai(user: User = Depends(get_current_user_optional)):
         return RedirectResponse(url=consume, status_code=303)
     detail = data.get("detail")
     message = detail.get("message") if isinstance(detail, dict) else None
-    set_flash(back, "error", message if isinstance(message, str) and message else _AI_UNAVAILABLE)
+    set_flash(back, "error", message[:200] if isinstance(message, str) and message else _AI_UNAVAILABLE)
     return back
