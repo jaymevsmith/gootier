@@ -585,14 +585,21 @@ def _seed_env_configs(db) -> None:
             raise
 
 
+_CLIENT_OPEN_PERMS = ("marketing.view", "marketing.social_connect", "marketing.social_post",
+                      "marketing.email_blast", "marketing.ai_generate")
+
+
 def _seed_role_configs(db) -> None:
+    """Seed role permissions. Gootier is tokens-only: every feature is open to
+    clients, so their marketing perms are forced True (an old explicit False
+    from the plan era is overwritten). Other roles keep admin edits."""
     from sqlalchemy.exc import IntegrityError
     defaults = {
         "admin":      {"marketing.view": True, "marketing.email_blast": True, "marketing.social_post": True, "marketing.ai_generate": True, "admin.view": True},
         "marketing":  {"marketing.view": True, "marketing.email_blast": True, "marketing.social_post": True, "marketing.ai_generate": True},
         "tech":       {"admin.view": True},
         "strategist": {},
-        "client":     {},
+        "client":     {k: True for k in _CLIENT_OPEN_PERMS},
     }
     for role, perms in defaults.items():
         try:
@@ -602,7 +609,10 @@ def _seed_role_configs(db) -> None:
             else:
                 current = existing.perms_dict()
                 for k, v in perms.items():
-                    current.setdefault(k, v)
+                    if role == "client":
+                        current[k] = v
+                    else:
+                        current.setdefault(k, v)
                 existing.perms_json = json.dumps(current)
             db.commit()
         except IntegrityError:

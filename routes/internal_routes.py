@@ -26,7 +26,6 @@ from services.ai_generator import generate_campaign
 from services.env_config import get_env
 from services.email_utils import send_blast_email
 from services.handoff import generate_token, hash_token, default_expiry
-from services.quotas import check_and_raise, check_per_call
 from services.social_publish import publish_to_connections
 from services import token_wallet
 
@@ -203,16 +202,6 @@ def _resolve_mcp_identity(db: Session, req: "_McpIdentityRequest") -> User:
     return user
 
 
-def _raise_quota_error(exc: HTTPException, code: str) -> None:
-    """Re-raise a plain-string-detail HTTPException from services/quotas.py
-    as this router's own structured shape, preserving the original
-    human-readable string as `message` so customer-facing copy can still
-    reflect Gootier's real limits without the MCP tool layer string-matching
-    UI prose."""
-    raise HTTPException(status_code=exc.status_code,
-                        detail={"error": code, "message": exc.detail}) from exc
-
-
 class EnsureAccountRequest(_McpIdentityRequest):
     pass
 
@@ -281,12 +270,8 @@ async def mcp_schedule_post(req: SchedulePostRequest, response: Response,
 
     if not user.perm("marketing.social_post"):
         raise HTTPException(status_code=403,
-                            detail={"error": "plan_upgrade_required",
+                            detail={"error": "permission_denied",
                                     "message": "Requires permission: marketing.social_post"})
-    try:
-        check_and_raise(db, user, "posts_per_month")
-    except HTTPException as exc:
-        _raise_quota_error(exc, "posts_quota_exceeded")
 
     post = SocialPost(
         user_id=user.id,
@@ -347,7 +332,7 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
 
     if not user.perm("marketing.email_blast"):
         raise HTTPException(status_code=403,
-                            detail={"error": "plan_upgrade_required",
+                            detail={"error": "permission_denied",
                                     "message": "Requires permission: marketing.email_blast"})
     from services.blast_billing import check_cap, debit_sent, estimate_tokens_for
     check_cap(db, len(req.recipients))
@@ -395,7 +380,7 @@ def mcp_draft_campaign(req: DraftCampaignRequest, response: Response,
 
     if not user.perm("marketing.ai_generate"):
         raise HTTPException(status_code=403,
-                            detail={"error": "plan_upgrade_required",
+                            detail={"error": "permission_denied",
                                     "message": "Requires permission: marketing.ai_generate"})
     from services.ai_generator import DEFAULT_MODEL_RATE_KEY
     token_wallet.require_tokens(db, user, 40_000, return_to=None)

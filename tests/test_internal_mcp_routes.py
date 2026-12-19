@@ -123,18 +123,13 @@ def test_social_connections_lists_only_this_users_active_connections(client, mon
 
 from unittest.mock import AsyncMock, patch
 
-from models import SocialPost, TierConfig
+from models import SocialPost
 
 
-def _seed_bronze_tier(s, **quota_overrides):
-    import json
-    quotas = {"posts_per_month": 100, "blasts_per_month": 10, "blast_recipients": 500,
-              "ai_generations_per_month": 20, **quota_overrides}
-    s.add(TierConfig(tier="bronze", perms_json=json.dumps({
-        "marketing.social_post": True, "marketing.email_blast": True,
-        "marketing.ai_generate": True,
-    }), quotas_json=json.dumps(quotas)))
-    s.commit()
+def _seed_bronze_tier(s):
+    """Historical name: seeds the role perms (every feature is open to clients)."""
+    from models import _seed_role_configs
+    _seed_role_configs(s)
 
 
 def test_schedule_post_rejects_a_connection_the_user_does_not_own(client, monkeypatch):
@@ -197,13 +192,13 @@ def test_schedule_post_publishes_immediately_when_unscheduled(mock_publish, clie
     s.close()
 
 
-def test_schedule_post_enforces_the_monthly_quota(client, monkeypatch):
+def test_schedule_post_works_for_a_trial_tier_client(client, monkeypatch):
     c, TestingSession = client
     _configure(monkeypatch)
     s = TestingSession()
-    _seed_bronze_tier(s, posts_per_month=0)
+    _seed_bronze_tier(s)
     owner = User(username="jane", email="jane@example.com", hashed_password="x",
-                role="client", tier="bronze", jhome_sub="sub-sp3")
+                role="client", tier="trial", jhome_sub="sub-sp3")
     s.add(owner)
     s.commit()
     conn = SocialConnection(user_id=owner.id, platform="facebook", account_name="Jane's Page",
@@ -219,8 +214,7 @@ def test_schedule_post_enforces_the_monthly_quota(client, monkeypatch):
              "content": "hello", "connection_ids": [conn_id]},
         headers={"X-Internal-Key": "test-mcp-key"},
     )
-    assert resp.status_code == 403
-    assert resp.json()["detail"]["error"] == "posts_quota_exceeded"
+    assert resp.status_code == 200
 
 
 def test_schedule_post_rejects_an_empty_connection_list(client, monkeypatch):
@@ -301,19 +295,18 @@ def test_schedule_email_blast_enforces_the_recipient_cap(client, monkeypatch):
     assert resp.json()["detail"]["error"] == "too_many_recipients"
 
 
-def test_schedule_email_blast_refuses_a_trial_tier_caller(client, monkeypatch):
+@patch("routes.internal_routes.send_blast_email")
+def test_schedule_email_blast_works_for_a_trial_tier_client(mock_send, client, monkeypatch):
     c, TestingSession = client
     _configure(monkeypatch)
     s = TestingSession()
-    import json
-    s.add(TierConfig(tier="trial", perms_json=json.dumps({"marketing.email_blast": False}),
-                     quotas_json=json.dumps({"blasts_per_month": 0, "blast_recipients": 0})))
-    s.commit()
+    _seed_bronze_tier(s)
     owner = User(username="jane", email="jane@example.com", hashed_password="x",
                 role="client", tier="trial", jhome_sub="sub-eb3")
     s.add(owner)
     s.commit()
     s.close()
+    mock_send.return_value = (1, 0)
 
     resp = c.post(
         "/internal/mcp/schedule-email-blast",
@@ -321,8 +314,7 @@ def test_schedule_email_blast_refuses_a_trial_tier_caller(client, monkeypatch):
              "subject": "Hi", "body_html": "<p>hi</p>", "recipients": ["a@x.com"]},
         headers={"X-Internal-Key": "test-mcp-key"},
     )
-    assert resp.status_code == 403
-    assert resp.json()["detail"]["error"] == "plan_upgrade_required"
+    assert resp.status_code == 200
 
 
 @patch("routes.internal_routes.generate_campaign")

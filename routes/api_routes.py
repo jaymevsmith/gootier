@@ -20,7 +20,6 @@ from services.media import (
     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
     resolve_model, submit_job,
 )
-from services.quotas import check_and_raise, check_per_call
 from services.social_publish import publish_to_connections
 
 logger = logging.getLogger("gootier.api")
@@ -245,8 +244,6 @@ async def create_post(
     ).all()
     if len(owned) != len(payload.connection_ids):
         raise HTTPException(status_code=400, detail="One or more connections invalid")
-
-    check_and_raise(db, user, "posts_per_month")
 
     post = SocialPost(
         user_id=user.id,
@@ -523,11 +520,8 @@ async def ai_schedule(
         from services.blast_billing import check_cap
         check_cap(db, len(payload.recipients))
 
-    # Pre-flight monthly quotas: we'll create N posts and M blasts in one shot.
     new_posts = sum(1 for i in payload.items if i.kind == "social_post")
     new_blasts = sum(1 for i in payload.items if i.kind == "email_blast")
-    if new_posts:
-        check_and_raise(db, user, "posts_per_month", increment=new_posts)
 
     conn_csv = ",".join(str(c.id) for c in owned)
     recipients_block = "\n".join(payload.recipients)

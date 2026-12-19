@@ -77,7 +77,6 @@
         <div class="user-avatar" aria-hidden="true">{{ ((user.nickname[:1] if user.nickname else user.username[:1]) if user else '?')|upper }}</div>
         <div class="flex-grow-1 min-width-0">
           <div class="user-meta-name">{{ (user.nickname or user.username) if user else 'Guest' }}</div>
-          <div class="user-meta-tier">{{ user.tier if user else '' }} plan</div>
         </div>
         <i class="fas fa-chevron-right small" style="opacity:.35;" aria-hidden="true"></i>
       </a>
