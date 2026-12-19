@@ -1,7 +1,7 @@
 ---
-phase: building
-milestone: "Tokens only, no plans: spec approved + plan written 2026-12-19; build next (Sonnet session)"
-progress: 85
+phase: testing
+milestone: "Tokens only, no plans: all 11 tasks built, PR open, awaiting Token Service PR #96 + operator steps (2026-12-19)"
+progress: 90
 tags: [fastapi, sqlalchemy, stripe, fal-ai, anthropic]
 connects_to:
   - to: Jhome-Token-Service
