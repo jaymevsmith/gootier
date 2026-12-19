@@ -1,4 +1,5 @@
 import logging
+from urllib.parse import quote
 import stripe
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -32,24 +33,49 @@ def _ensure_stripe_key() -> str:
 
 # ------------------------------ Pages ------------------------------ #
 
+def _balance_state(display_value):
+    """normal | low | zero | unknown. Computed here so the thresholds live in one place."""
+    if display_value is None:
+        return "unknown"
+    if display_value == 0:
+        return "zero"
+    if display_value < 100:
+        return "low"
+    return "normal"
+
+
 @router.get("/billing")
 async def billing_page(
     request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    from services.token_wallet import balance_tokens_or_none
     from services.env_config import get_env
+    from services.token_wallet import safe_return_to, wallet_status_or_none
     # This page is the one a customer reaches FOR the balance, and the one they
     # are sent to when they run out -- a 500 here on a Token Service blip is the
-    # worst possible place for one.
-    raw_balance = balance_tokens_or_none(db, user)
+    # worst possible place for one. None (unknown) renders as an em-dash.
+    st = wallet_status_or_none(db, user)
     return templates.TemplateResponse(request, "billing.html", {
         "user": user,
-        "token_balance_display": None if raw_balance is None else raw_balance // 1000,
+        "token_balance_display": None if st is None else st.get("balance_display"),
+        "return_to": safe_return_to(request.query_params.get("return_to")),
         "token_service_url": get_env("TOKEN_SERVICE_URL", "https://jhome-token-service-production.up.railway.app"),
         "token_service_app_slug": "gootier",
     })
+
+
+@router.get("/api/billing/tokens")
+async def billing_tokens_balance(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Balance for the badge: {"balance_display", "state"}. Unknown (Token
+    Service unreachable) is a 200 with null, never zero."""
+    from services.token_wallet import wallet_status_or_none
+    st = wallet_status_or_none(db, user)
+    shown = None if st is None else st.get("balance_display")
+    return {"balance_display": shown, "state": _balance_state(shown)}
 
 
 # ------------------------------ Checkout ------------------------------ #
@@ -65,20 +91,23 @@ async def create_tokens_checkout(
     if not bundle_name:
         raise HTTPException(status_code=400, detail="bundle_name is required")
 
-    from services.token_wallet import ensure_wallet
+    from services.token_wallet import ensure_wallet, safe_return_to
 
     import httpx
-    from services.env_config import get_env
+    return_to = safe_return_to(payload.get("return_to"))
     base_url = get_env("TOKEN_SERVICE_URL", "https://jhome-token-service-production.up.railway.app")
     try:
         wallet_id = ensure_wallet(db, user)
+        success_url = f"{_app_url()}/billing?credits_added=1"
+        if return_to:
+            success_url += "&return_to=" + quote(return_to, safe="")
         resp = httpx.post(
             f"{base_url}/checkout",
             headers={"X-API-Key": get_env("TOKEN_SERVICE_API_KEY", "")},
             json={
                 "wallet_id": wallet_id,
                 "bundle_name": bundle_name,
-                "success_url": f"{_app_url()}/billing?credits_added=1",
+                "success_url": success_url,
                 "cancel_url": f"{_app_url()}/billing?credits_cancelled=1",
             },
             timeout=10,

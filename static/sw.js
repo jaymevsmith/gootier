@@ -10,7 +10,7 @@
  * Bump CACHE_VERSION on every deploy so old assets get purged.
  */
 
-const CACHE_VERSION = "gootier-v1";
+const CACHE_VERSION = "gootier-v2";
 const STATIC_CACHE  = `${CACHE_VERSION}-static`;
 const PAGES_CACHE   = `${CACHE_VERSION}-pages`;
 

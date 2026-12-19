@@ -114,6 +114,10 @@ class FakeJTSClient:
     def get_balance(self, wallet_id):
         return self.raw
 
+    def wallet_status(self, external_user_id, email="", customer_ref=None):
+        return {"wallet_id": 320, "balance_tokens": self.raw,
+                "balance_display": round(self.raw / 1000)}
+
 
 @pytest.fixture
 def render(monkeypatch):

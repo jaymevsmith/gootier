@@ -150,7 +150,27 @@
     }
     if (opts.progress) TJ.progress.done(opts.successMsg || null);
     else if (opts.successMsg) TJ.notify.success(opts.successMsg);
+    if (spendsTokens(method, url, data)) {
+      // The token badge listens for this and re-fetches the balance.
+      window.dispatchEvent(new Event('jhome:tokens-changed'));
+    }
     return data;
+  }
+
+  // Billable front-end actions: AI generation and scheduling, media job
+  // submits (compose, image, video, music), email blast sends. Media jobs
+  // debit in the background, so a polled job reaching a final state also
+  // counts. Covers every TJ.api caller in one place.
+  function spendsTokens(method, url, data) {
+    const path = String(url).split('?')[0];
+    if (method === 'POST') {
+      return path.startsWith('/api/ai/') || path.startsWith('/api/media/jobs')
+          || path === '/api/email-blasts';
+    }
+    if (method === 'GET' && /^\/api\/media\/jobs\/[^/]+$/.test(path)) {
+      return !!data && (data.status === 'done' || data.status === 'failed');
+    }
+    return false;
   }
 
   TJ.api = {
