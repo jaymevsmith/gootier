@@ -1317,3 +1317,12 @@ Branch `claude/tokens-only-billing-4ceba8` (built on `origin/main` `555c094`), P
 - `users.tier` default still fills "trial" on signup, so any leftover `tier == "trial"` check passes for everyone: that is how the plan emails nearly shipped. Grep `tier` after touching billing.
 - Token Service categories: `email` does not exist; `telephony` carries x3 markup, which would have made the price $0.003.
 - `safe_return_to` must reject tab/newline (browsers strip them, turning `/\t/evil.com` into `//evil.com`).
+
+## Tokens only: deployed (2026-12-19)
+
+- Token Service first: jaymevsmith/jhome-token-service#96 merged (`b00031d`), deployed, `gootier-email-recipient` registered at $0.001 per recipient (category `fixed_price`, live markup 1.0, so the customer pays exactly $0.001). Token Service `gootier` app row checked: `trial_tokens` 250000, `shares_customer_balance` true.
+- Railway variables set by the owner on service `a1dc7442-a1f6-4248-9441-b9b0d70faddc` (project `c6ffd880-80b9-4a98-b062-77b3123c83ec`, production): `BACKOFFICE_BILLING_URL=https://backoffice.biztek.io/billing`, `MCP_SERVER_INTERNAL_KEY` (64 chars, generated with `openssl rand -hex 32`, never printed). The Backoffice MCP Server needs this same value when its Gootier tools are built; copy it Railway to Railway without printing it.
+- PR #18 merged as `7966937`; git-linked deploy reached SUCCESS on that commit. Container cmdline `gunicorn ... main:app`, `MCP_SERVER_INTERNAL_KEY` present in the running `routes/internal_routes.py`, `templates/` has no plans page. Public smoke: `/` 303, `/login` 200, `/signup` 200, `/billing` 401 logged out; login page has no token badge and keeps the "Powered by Biztek.io" footer; no errors in startup logs.
+- **Still not verified:** a real signed-in 402 redirect, a real email blast charge, the badge at <=1024px, the iOS safe area. Do these with a test account next.
+- **Open (from the build):** the admin Users page can still edit `tier` and `subscribed_until` (dead fields now); clean up separately.
+- **Tell the MCP Server design** (Biztek-MCP-Server, spec `2026-12-19-gootier-tools-in-mcp-server-design`): Gootier's MCP refusals now use code `permission_denied` (was `plan_upgrade_required`), and `ensure-account` returns only `{"user_id"}` (no `tier`).
