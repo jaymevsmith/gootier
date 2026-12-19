@@ -38,8 +38,11 @@ class JTSClient:
     def _headers(self) -> dict:
         return {"X-API-Key": self.api_key}
 
-    def ensure_wallet(self, external_user_id: str, email: str = "",
-                       customer_ref: Optional[str] = None) -> int:
+    def wallet_status(self, external_user_id: str, email: str = "",
+                      customer_ref: Optional[str] = None) -> dict:
+        """POST /wallets: get-or-create, apply customer_ref grouping, and return
+        {"wallet_id", "balance_tokens", "balance_display"} in one round trip.
+        Balance keys are None when the response omits them."""
         payload = {"external_user_id": external_user_id, "email": email}
         if customer_ref:
             payload["customer_ref"] = customer_ref
@@ -49,8 +52,16 @@ class JTSClient:
             json=payload,
         )
         if resp.status_code != 200:
-            raise JTSError(f"ensure_wallet failed: {resp.status_code} {resp.text}")
-        return int(resp.json()["wallet_id"])
+            raise JTSError(f"wallet_status failed: {resp.status_code} {resp.text}")
+        body = resp.json()
+        bt, bd = body.get("balance_tokens"), body.get("balance_display")
+        return {"wallet_id": int(body["wallet_id"]),
+                "balance_tokens": int(bt) if bt is not None else None,
+                "balance_display": int(bd) if bd is not None else None}
+
+    def ensure_wallet(self, external_user_id: str, email: str = "",
+                      customer_ref: Optional[str] = None) -> int:
+        return self.wallet_status(external_user_id, email, customer_ref)["wallet_id"]
 
     def get_balance(self, wallet_id: int) -> int:
         resp = self._client.get(
