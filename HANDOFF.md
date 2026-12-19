@@ -1337,3 +1337,32 @@ Branch `claude/tokens-only-billing-4ceba8` (built on `origin/main` `555c094`), P
 - **Open / not verified:** not checked in a browser at 375px and 1280px (tests cover markup only). The Gootier MCP must accept `GOOTIER_HANDOFF_KEY` and serve `/enter?` as its `consume_url` path; its `APP_BASE_URL` must equal `GOOTIER_MCP_URL`, or the host check turns every handoff into the "unavailable" sentence. Live walk (plan B9 steps 2-3) still to do with a test account.
 - Trap: `consume_url` check is by prefix on `<base>/enter?`, so a base with a trailing slash is stripped first; a different path on the MCP is refused on purpose.
 - Review fixes: the handoff URL must be https (http only for localhost), otherwise the feature counts as unconfigured and the link hides (the shared key never travels in clear text); refusal messages are cut to 200 characters so the flash cookie stays small. Known and left: `ai_connect_enabled()` reads the env twice per page render (two small queries); a GET mints the handoff token (CSRF-triggerable but the token is unreadable to the attacker).
+
+## Connect your AI: deployed (2026-12-19)
+
+**State: live.** PR #20 merged as `cdbf654`. GitHub auto-deployed it; the new code was in the container about
+60 seconds after the merge. The Gootier MCP side (gootier-mcp-server#6, `2efb7b3`) was deployed first.
+
+**Variables** (on service `a1dc7442-a1f6-4248-9441-b9b0d70faddc`, project
+`c6ffd880-80b9-4a98-b062-77b3123c83ec`, production; set by the owner, never printed):
+- `GOOTIER_HANDOFF_KEY`: 64 chars, identical to the Gootier MCP's (sha256 compare).
+- `GOOTIER_MCP_URL`: `https://gootier-mcp-server-production.up.railway.app`. This must equal the Gootier MCP's
+  `APP_BASE_URL`, or every handoff turns into the "unavailable" flash.
+
+**Verified live:**
+- In the container:
+  - The process is `gunicorn ... main:app`.
+  - `/connect-ai` is in `web_routes.router`.
+  - `get_env` reads both values (the URL, and a 64-char key).
+  - Gootier's key posted to the Gootier MCP's `/internal/handoff` with an empty body gets 422 (accepted); with
+    no key it gets 401.
+- From outside: a signed-out `GET https://gootier.biztek.io/connect-ai` is a 303 to `/login`.
+
+**NOT verified:**
+- The signed-in click-through and the link at phone and desktop widths. The owner chose to skip the throwaway
+  test account. Note that a test account must have a **verified** email: signup sets `is_verified=False`, and
+  the Gootier MCP refuses unverified handoffs with "Verify your email address in Gootier first".
+
+**Also live on 2026-12-19**, built in another repo:
+- The Backoffice MCP Server's `gootier_*` tools (jhome-mcp-server#138) call `/internal/mcp/*` with
+  `MCP_SERVER_INTERNAL_KEY`. That pairing is checked: 422 with the key, 401 with a wrong one.
