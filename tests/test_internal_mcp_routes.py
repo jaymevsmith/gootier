@@ -33,11 +33,10 @@ def client():
     engine.dispose()
 
 
-def _configure(monkeypatch):
-    monkeypatch.setattr(
-        "routes.internal_routes.get_env",
-        lambda key, default="": {"GOOTIER_MCP_INTERNAL_KEY": "test-mcp-key"}.get(key, default),
-    )
+def _configure(monkeypatch, **extra):
+    env = {"GOOTIER_MCP_INTERNAL_KEY": "test-mcp-key", **extra}
+    monkeypatch.setattr("routes.internal_routes.get_env",
+                        lambda key, default="", **kw: env.get(key, default))
 
 
 def test_ensure_account_without_the_key_is_refused(client):
@@ -58,7 +57,7 @@ def test_ensure_account_creates_and_returns_the_user(client, monkeypatch):
     )
     assert resp.status_code == 200
     body = resp.json()
-    assert body["tier"] == "trial"
+    assert "tier" not in body
     assert resp.headers["cache-control"] == "no-store"
 
     s = TestingSession()
@@ -82,7 +81,7 @@ def test_ensure_account_reuses_an_existing_user_by_email(client, monkeypatch):
         headers={"X-Internal-Key": "test-mcp-key"},
     )
     assert resp.status_code == 200
-    assert resp.json()["tier"] == "silver"
+    assert "tier" not in resp.json() and "user_id" in resp.json()
 
 
 from models import SocialConnection
@@ -342,31 +341,6 @@ def test_draft_campaign_returns_the_generated_items(mock_generate, client, monke
     assert resp.json() == {"items": [{"kind": "social_post", "content": "Buy now"}]}
 
 
-def test_mcp_routes_never_link_the_wallet(client, monkeypatch):
-    """The design spec is explicit: none of the 5 /internal/mcp/* routes
-    bill Jhome tokens this slice, so none of them should link the wallet --
-    unlike /internal/handoff, which still must. Found during the Part A
-    whole-branch review: resolve_or_create_gootier_user inherited
-    handoff()'s unconditional wallet-link, silently contradicting that
-    intent for every MCP route."""
-    c, TestingSession = client
-    _configure(monkeypatch)
-    calls = []
-    monkeypatch.setattr(
-        "routes.internal_routes.token_wallet.link_wallet_to_customer",
-        lambda db, user: calls.append(user.id) or 999,
-    )
-
-    resp = c.post(
-        "/internal/mcp/ensure-account",
-        json={"email": "new-wallet-check@example.com", "jhome_sub": "sub-wallet-1",
-             "email_verified": True},
-        headers={"X-Internal-Key": "test-mcp-key"},
-    )
-    assert resp.status_code == 200
-    assert calls == []
-
-
 def test_schedule_email_blast_rejects_an_empty_recipient_list(client, monkeypatch):
     c, TestingSession = client
     _configure(monkeypatch)
@@ -486,3 +460,88 @@ def test_schedule_email_blast_with_no_tokens_is_402(client, monkeypatch):
                   headers={"X-Internal-Key": "test-mcp-key"})
     assert resp.status_code == 402
     assert resp.json()["detail"]["error"] == "insufficient_tokens"
+
+
+def test_second_internal_key_is_accepted(client, monkeypatch):
+    c, _ = client
+    _configure(monkeypatch, MCP_SERVER_INTERNAL_KEY="server-key")
+    r = c.post("/internal/mcp/ensure-account", headers={"X-Internal-Key": "server-key"},
+               json={"email": "k@example.com", "jhome_sub": "s-k", "email_verified": True})
+    assert r.status_code == 200
+
+
+def test_empty_keys_never_match(client, monkeypatch):
+    c, _ = client
+    _configure(monkeypatch, GOOTIER_MCP_INTERNAL_KEY="", MCP_SERVER_INTERNAL_KEY="")
+    r = c.post("/internal/mcp/ensure-account", headers={"X-Internal-Key": ""},
+               json={"email": "k@example.com", "email_verified": True})
+    assert r.status_code == 401
+
+
+class _RecordingWallet(_FakeWalletClient):
+    def __init__(self, balance):
+        super().__init__(balance)
+        self.status_calls = []
+
+    def wallet_status(self, external_user_id, email="", customer_ref=None):
+        self.status_calls.append(customer_ref)
+        return super().wallet_status(external_user_id, email, customer_ref)
+
+
+def test_billed_routes_link_wallet_free_routes_do_not(client, monkeypatch):
+    c, TestingSession = client
+    _configure(monkeypatch)
+    fake = _RecordingWallet(10_000_000)
+    monkeypatch.setattr("services.token_wallet._client", lambda: fake)
+    monkeypatch.setattr("routes.internal_routes.generate_campaign",
+                        lambda **kw: {"items": [], "_usage": {}})
+    monkeypatch.setattr("routes.internal_routes.send_blast_email", lambda s, b, r: (1, 0))
+    h = {"X-Internal-Key": "test-mcp-key"}
+    ident = {"email": "w@example.com", "jhome_sub": "sub-w", "email_verified": True}
+
+    c.post("/internal/mcp/ensure-account", json=ident, headers=h)
+    c.post("/internal/mcp/social-connections", json=ident, headers=h)
+    c.post("/internal/mcp/schedule-post",
+           json={**ident, "content": "x", "connection_ids": []}, headers=h)
+    assert fake.status_calls == []
+
+    r = c.post("/internal/mcp/draft-campaign",
+               json={**ident, "plan": "a marketing plan with enough words"}, headers=h)
+    assert r.status_code == 200
+    r = c.post("/internal/mcp/schedule-email-blast",
+               json={**ident, "subject": "Hi", "body_html": "<p>x</p>",
+                     "recipients": ["a@x.com"]}, headers=h)
+    assert r.status_code == 200
+    assert fake.status_calls == ["sub-w", "sub-w"]
+
+
+def test_402_for_linked_caller_points_at_backoffice(client, monkeypatch):
+    c, TestingSession = client
+    _configure(monkeypatch, BACKOFFICE_BILLING_URL="https://backoffice.example/billing")
+    _jane(TestingSession)
+    monkeypatch.setattr("services.token_wallet._client", lambda: _FakeWalletClient(0))
+    r = c.post("/internal/mcp/draft-campaign", json=_draft_body(),
+               headers={"X-Internal-Key": "test-mcp-key"})
+    assert r.status_code == 402
+    d = r.json()["detail"]
+    assert d["error"] == "insufficient_tokens"
+    assert d["purchase_url"] == "https://backoffice.example/billing"
+    assert d["balance_display"] == 0 and d["required_display"] == 40
+    assert "return_to" not in d and d["message"]
+
+
+def test_402_for_unlinked_caller_points_at_gootier(client, monkeypatch):
+    c, TestingSession = client
+    _configure(monkeypatch, APP_URL="https://gootier.example/",
+               BACKOFFICE_BILLING_URL="https://backoffice.example/billing")
+    s = TestingSession()
+    s.add(User(username="jane", email="jane@example.com", hashed_password="x", role="client"))
+    s.commit()
+    s.close()
+    monkeypatch.setattr("services.token_wallet._client", lambda: _FakeWalletClient(0))
+    body = _draft_body()
+    body.pop("jhome_sub")
+    r = c.post("/internal/mcp/draft-campaign", json=body,
+               headers={"X-Internal-Key": "test-mcp-key"})
+    assert r.status_code == 402
+    assert r.json()["detail"]["purchase_url"] == "https://gootier.example/billing"

@@ -311,6 +311,8 @@ KNOWN_ENV_KEYS = [
     ("GOOGLE_AUTH_REDIRECT",      "auth",   False, False, "Sign in with Google redirect URI, e.g. https://yourhost/oauth/google/callback. Must be registered in Google Cloud Console alongside the YouTube redirect."),
     ("GOOTIER_INTERNAL_KEY",      "auth",   True,  False, "Shared secret the Backoffice presents as X-Internal-Key on POST /internal/handoff. Empty = the endpoint fails closed (401 on every call)."),
     ("GOOTIER_MCP_INTERNAL_KEY",  "auth",   True,  False, "Shared secret the Gootier-MCP-Server presents as X-Internal-Key on POST /internal/mcp/*. Empty = every MCP route fails closed (401 on every call)."),
+    ("MCP_SERVER_INTERNAL_KEY",   "auth",   True,  False, "Second shared secret, presented by the MCP Server as X-Internal-Key on POST /internal/mcp/*. Empty = not accepted."),
+    ("BACKOFFICE_BILLING_URL",    "billing", False, False, "Backoffice token purchase page, sent as purchase_url to MCP callers linked to the Backoffice."),
 
     ("FAL_API_KEY",            "ai",      True,  False, "fal.ai API key powering image + video generation."),
 ]
