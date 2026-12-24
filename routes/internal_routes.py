@@ -12,7 +12,8 @@ import secrets
 from datetime import datetime
 from typing import List
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -27,6 +28,7 @@ from services.env_config import get_env
 from services.email_utils import send_blast_email
 from services.handoff import generate_token, hash_token, default_expiry
 from services.social_publish import publish_to_connections
+from services.times import MissingZone, to_utc_naive
 from services import token_wallet
 
 log = logging.getLogger("gootier.internal_handoff")
@@ -205,6 +207,24 @@ def _resolve_mcp_identity(db: Session, req: "_McpIdentityRequest") -> User:
     return user
 
 
+class MissingZoneRefusal(HTTPException):
+    pass
+
+
+def missing_zone_response(request: Request, exc: MissingZoneRefusal) -> JSONResponse:
+    """The reason goes under `detail` and also at the top level, which is the
+    only place the Gootier MCP in use today looks. Registered in main.py."""
+    return JSONResponse({"detail": exc.detail, **exc.detail}, status_code=exc.status_code)
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    """A time without a zone is refused: guessing would post at the wrong hour."""
+    try:
+        return to_utc_naive(value, require_zone=True)
+    except MissingZone as exc:
+        raise MissingZoneRefusal(status_code=422, detail={"error": "missing_timezone", "message": str(exc)})
+
+
 class EnsureAccountRequest(_McpIdentityRequest):
     pass
 
@@ -278,7 +298,7 @@ async def mcp_schedule_post(req: SchedulePostRequest, response: Response,
         video_url=req.video_url,
         link_url=req.link_url,
         connection_ids=",".join(str(c.id) for c in owned),
-        scheduled_at=req.scheduled_at,
+        scheduled_at=_utc(req.scheduled_at),
         status="pending",
     )
     db.add(post)
@@ -338,7 +358,7 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
         body_html=req.body_html,
         recipient_list="\n".join(req.recipients),
         recipient_count=len(req.recipients),
-        scheduled_at=req.scheduled_at,
+        scheduled_at=_utc(req.scheduled_at),
         status="pending",
     )
     db.add(blast)

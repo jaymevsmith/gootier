@@ -21,6 +21,7 @@ from services.media import (
     resolve_model, submit_job,
 )
 from services.social_publish import publish_to_connections
+from services.times import to_utc_naive
 
 logger = logging.getLogger("gootier.api")
 
@@ -226,6 +227,8 @@ async def disconnect(
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found")
     conn.is_active = False
+    conn.access_token = ""      # NOT NULL column; the privacy page promises the token is gone
+    conn.refresh_token = None
     db.commit()
     log_action(db, user, "DELETE", "SocialConnection", str(conn.id))
     return {"ok": True}
@@ -237,6 +240,9 @@ async def create_post(
     user: User = Depends(require_perm("marketing.social_post")),
     db: Session = Depends(get_db),
 ):
+    if not payload.connection_ids:
+        # Zero channels would pass the check below (0 == 0) and count as published.
+        raise HTTPException(status_code=400, detail="Choose at least one channel.")
     owned = db.query(SocialConnection).filter(
         SocialConnection.id.in_(payload.connection_ids),
         SocialConnection.user_id == user.id,
@@ -252,7 +258,7 @@ async def create_post(
         video_url=payload.video_url,
         link_url=payload.link_url,
         connection_ids=",".join(str(c.id) for c in owned),
-        scheduled_at=payload.scheduled_at,
+        scheduled_at=to_utc_naive(payload.scheduled_at),
         status="pending",
     )
     db.add(post)
@@ -292,12 +298,13 @@ async def reschedule_post(
         raise HTTPException(status_code=404, detail="Post not found")
     if post.status != "pending":
         raise HTTPException(status_code=400, detail="Only pending posts can be rescheduled")
-    if payload.scheduled_at < datetime.utcnow():
+    when = to_utc_naive(payload.scheduled_at)
+    if when < datetime.utcnow():
         raise HTTPException(status_code=400, detail="Cannot reschedule into the past")
-    post.scheduled_at = payload.scheduled_at
+    post.scheduled_at = when
     db.commit()
     log_action(db, user, "UPDATE", "SocialPost", str(post.id),
-               detail=f"Rescheduled to {payload.scheduled_at.isoformat()}")
+               detail=f"Rescheduled to {when.isoformat()}Z")
     return {"ok": True, "scheduled_at": post.scheduled_at}
 
 
@@ -315,12 +322,13 @@ async def reschedule_blast(
         raise HTTPException(status_code=404, detail="Blast not found")
     if blast.status != "pending":
         raise HTTPException(status_code=400, detail="Only pending blasts can be rescheduled")
-    if payload.scheduled_at < datetime.utcnow():
+    when = to_utc_naive(payload.scheduled_at)
+    if when < datetime.utcnow():
         raise HTTPException(status_code=400, detail="Cannot reschedule into the past")
-    blast.scheduled_at = payload.scheduled_at
+    blast.scheduled_at = when
     db.commit()
     log_action(db, user, "UPDATE", "EmailBlast", str(blast.id),
-               detail=f"Rescheduled to {payload.scheduled_at.isoformat()}")
+               detail=f"Rescheduled to {when.isoformat()}Z")
     return {"ok": True, "scheduled_at": blast.scheduled_at}
 
 
@@ -437,7 +445,7 @@ async def create_blast(
         body_html=payload.body_html,
         recipient_list="\n".join(payload.recipients),
         recipient_count=len(payload.recipients),
-        scheduled_at=payload.scheduled_at,
+        scheduled_at=to_utc_naive(payload.scheduled_at),
         status="pending",
     )
     db.add(blast)
@@ -591,7 +599,7 @@ async def ai_schedule(
                 image_url=item.image_url,
                 link_url=item.link_url,
                 connection_ids=conn_csv,
-                scheduled_at=item.scheduled_at,
+                scheduled_at=to_utc_naive(item.scheduled_at),
                 status="pending",
                 ai_generated=True,
             )
@@ -629,7 +637,7 @@ async def ai_schedule(
                 body_html=item.content,
                 recipient_list=recipients_block,
                 recipient_count=len(payload.recipients),
-                scheduled_at=item.scheduled_at,
+                scheduled_at=to_utc_naive(item.scheduled_at),
                 status="pending",
                 ai_generated=True,
             ))

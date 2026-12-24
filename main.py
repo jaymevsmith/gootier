@@ -82,6 +82,7 @@ app.include_router(stripe_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(media_routes.router)
 app.include_router(internal_routes.router)
+app.add_exception_handler(internal_routes.MissingZoneRefusal, internal_routes.missing_zone_response)
 app.include_router(api_router)
 
 
