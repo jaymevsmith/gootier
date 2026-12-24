@@ -514,8 +514,7 @@ async def google_auth_callback(
         user = db.query(User).filter(User.email == email).first()
         if user and user.is_active:
             if not user.is_verified:
-                reclaim(db, user)
-                removed = True
+                removed = reclaim(db, user, proof="Google sign-in", google_sub=sub)
             user.google_sub = sub
             db.commit()
     if not user:

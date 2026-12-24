@@ -153,7 +153,7 @@ def test_email_lookup_is_case_insensitive(client, monkeypatch):
     _configure(monkeypatch)
     s = TestingSession()
     s.add(User(username="mixedcase", email="MixedCase@Example.com", hashed_password="x",
-                role="client", tier="trial"))
+                is_verified=True, role="client", tier="trial"))
     s.commit()
     s.close()
 
