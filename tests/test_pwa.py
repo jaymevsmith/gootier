@@ -59,3 +59,29 @@ def test_every_declared_icon_exists():
     for icon in m["icons"]:
         rel = icon["src"].removeprefix("/static/")
         assert (static / rel).exists(), f"manifest declares a missing icon: {icon['src']}"
+
+
+def _png_size(path):
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"{path.name} is not a PNG"
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def test_every_base_template_links_the_tab_icons():
+    static = TEMPLATES.parent / "static"
+    for base in ("base.html", "public_base.html", "auth_base.html"):
+        html = _read(base)
+        for name in ("favicon.ico", "favicon-32.png", "favicon-64.png"):
+            assert f'href="/static/icons/{name}"' in html, f"{base} does not link {name}"
+            assert (static / "icons" / name).exists()
+    assert _png_size(static / "icons" / "favicon-32.png") == (32, 32)
+    assert _png_size(static / "icons" / "favicon-64.png") == (64, 64)
+
+
+def test_the_icons_are_the_size_they_claim():
+    import json
+    static = TEMPLATES.parent / "static"
+    for icon in json.loads((static / "manifest.webmanifest").read_text())["icons"]:
+        w, h = _png_size(static / icon["src"].removeprefix("/static/"))
+        assert f"{w}x{h}" == icon["sizes"]
+    assert _png_size(static / "icons" / "apple-touch-icon.png") == (180, 180)
