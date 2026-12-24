@@ -3,6 +3,7 @@ import re
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 import auth
@@ -225,3 +226,28 @@ def test_deleting_after_the_session_ran_out_goes_to_sign_in(site):
     site.cookies.set("csrf_token", "t")
     r = site.post("/profile/delete", data={"confirm": "DELETE", "csrf_token": "t"})
     assert (r.status_code, r.headers["location"]) == (303, "/login")
+
+
+def test_deletion_clears_the_old_credit_ledger_left_in_production(site, db, test_engine):
+    """6bc329a removed the model but never dropped the table or its foreign keys."""
+    with test_engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        conn.exec_driver_sql(
+            "CREATE TABLE credit_ledger (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), "
+            "delta INTEGER NOT NULL, media_job_id INTEGER REFERENCES media_jobs(id))")
+        conn.commit()
+    ann, bob = person(db, "ann"), person(db, "bob")
+    fill(db, ann)
+    fill(db, bob)
+    jobs = {job.user_id: job.id for job in db.query(MediaJob)}
+    insert = text("INSERT INTO credit_ledger (user_id, delta, media_job_id) VALUES (:u, 1, :j)")
+    # Ann's own rows, one with no job, one of another account's pointing at her job, and one that must stay.
+    for user_id, job_id in ((ann.id, jobs[ann.id]), (ann.id, None), (bob.id, jobs[ann.id]), (bob.id, jobs[bob.id])):
+        db.execute(insert, {"u": user_id, "j": job_id})
+        db.commit()
+    bob_id, bob_job = bob.id, jobs[bob.id]
+    sign_in(site, ann)
+    assert delete(site, "DELETE").headers["location"] == "/"
+    db.expire_all()
+    assert [u.username for u in db.query(User)] == ["bob"]
+    assert db.execute(text("SELECT user_id, media_job_id FROM credit_ledger")).all() == [(bob_id, bob_job)]
