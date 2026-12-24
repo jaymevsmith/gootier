@@ -259,6 +259,8 @@ def take_upload_link(db: Session, row: MediaUploadLink) -> bool:
 
 
 def delete_file(db: Session, media: MediaFile) -> None:
+    """The bytes first: if storage fails, the row stays and the customer can try
+    again. Removing an object that is already gone is fine, so a retry is safe."""
+    get_storage(db).delete(media.storage_key)
     media.deleted_at = datetime.utcnow()
     db.commit()
-    get_storage(db).delete(media.storage_key)

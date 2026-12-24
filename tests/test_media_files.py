@@ -273,6 +273,23 @@ def test_see_through_pictures_get_a_white_background_and_lose_their_location(db,
     assert b"Exif" not in stored
 
 
+def test_a_file_storage_cannot_remove_stays_so_it_can_be_tried_again(db, files, monkeypatch):
+    row = keep(db, files / "wide.png")
+    real = media_library.get_storage
+
+    class Down:
+        def delete(self, key):
+            raise OSError("storage is down")
+    monkeypatch.setattr(media_library, "get_storage", lambda db=None: Down())
+    with pytest.raises(OSError):
+        media_library.delete_file(db, row)
+    db.rollback()
+    assert db.get(MediaFile, row.id).deleted_at is None
+    monkeypatch.setattr(media_library, "get_storage", real)
+    media_library.delete_file(db, row)
+    assert row.deleted_at is not None
+
+
 # ---- storage
 
 def test_storage_keys_cannot_leave_the_folder(tmp_path):

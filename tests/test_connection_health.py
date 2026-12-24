@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect
+from sqlalchemy.exc import OperationalError
 
 import models
 from models import DataDeletionRequest, SocialConnection
@@ -269,3 +270,58 @@ def test_customers_are_told_once_before_a_connection_ends(db, monkeypatch):
     assert [c.status for c in (soon, over, fine)] == ["active", "needs_reconnect", "active"]
     assert mail[0][0] == "Reconnect LinkedIn to keep posting"
     assert "Ann &lt;b&gt;" in mail[0][1] and mail[0][2] == ["ann@example.com"]
+
+
+@pytest.mark.parametrize("answer", [
+    R(400, json={"error": "invalid_request"}), R(400, json={"error": "temporarily_unavailable"}),
+    R(200, json={"error": "server_error"}), R(400, json={}), R(400, json={"error": {"code": "x"}}),
+])
+def test_only_a_refused_token_asks_for_a_reconnect(db, monkeypatch, answer):
+    """A blank client id on our side must not disconnect every customer."""
+    conn = make(db, person(db), "tiktok", refresh_token="r1", expires_at=datetime.utcnow())
+    with pytest.raises(connections.RenewalFailed):
+        fresh(db, conn, monkeypatch, lambda q: answer)
+    assert (conn.status, conn.refresh_token) == ("active", "r1")
+
+
+def test_tiktok_refusing_the_token_inside_http_200_asks_for_a_reconnect(db, monkeypatch):
+    conn = make(db, person(db), "tiktok", refresh_token="r1", expires_at=datetime.utcnow())
+    with pytest.raises(connections.ReconnectNeeded):
+        fresh(db, conn, monkeypatch, lambda q: R(200, json={"error": "invalid_grant"}))
+    assert conn.status == "needs_reconnect"
+
+
+def test_renewal_needs_only_one_database_connection(db, test_engine, monkeypatch):
+    """A second one, opened while the row is locked, can wait on a full pool and lose the new token."""
+    conn = make(db, person(db), "tiktok", refresh_token="r1", expires_at=datetime.utcnow())
+    out, most = [], []
+
+    def taken(*_):
+        out.append(1)
+        most.append(len(out))
+    given = lambda *_: out and out.pop()
+    conn_id = conn.id
+    db.commit()
+    event.listen(test_engine, "checkout", taken)
+    event.listen(test_engine, "checkin", given)
+    try:
+        answer_with(monkeypatch, "services.connections._new_client",
+                    lambda q: R(200, json={"access_token": "a2", "refresh_token": "r2", "expires_in": 7200}))
+        assert asyncio.run(connections.fresh_token(db, conn_id)) == "a2"
+    finally:
+        event.remove(test_engine, "checkout", taken)
+        event.remove(test_engine, "checkin", given)
+    assert max(most) == 1
+
+
+def test_a_new_refresh_token_that_cannot_be_saved_is_logged_without_tokens(db, monkeypatch, caplog):
+    conn = make(db, person(db), "tiktok", refresh_token="r1", expires_at=datetime.utcnow())
+
+    class Broken(connections.Session):
+        def commit(self):
+            raise OperationalError("UPDATE", {}, Exception("disk gone"))
+    monkeypatch.setattr(connections, "Session", Broken)
+    with pytest.raises(OperationalError):
+        fresh(db, conn, monkeypatch, lambda q: R(200, json={"access_token": "SECRET-A", "refresh_token": "SECRET-R", "expires_in": 7200}))
+    assert f"connection {conn.id}: the new refresh token could not be saved" in caplog.text
+    assert "SECRET" not in caplog.text

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from models import SocialConnection, User
 from services.email_utils import send_blast_email
 from services.env_config import get_env
+from services.secrets import pinned_key
 
 logger = logging.getLogger("gootier.connections")
 YT_TOKEN = "https://oauth2.googleapis.com/token"
@@ -143,7 +144,8 @@ async def _renew(bind, conn_id: int) -> str:
     """The row is locked for the whole refresh. TikTok kills the old refresh token as
     soon as it is used, so two workers refreshing together would lose the account.
     """
-    with Session(bind=bind, autoflush=False) as db:
+    with Session(bind=bind, autoflush=False) as db, pinned_key(db):
+        rotated = False
         conn = (db.query(SocialConnection).filter(SocialConnection.id == conn_id)
                 .with_for_update().populate_existing().one())
         try:
@@ -170,17 +172,21 @@ async def _renew(bind, conn_id: int) -> str:
                 body = resp.json()
             except ValueError:
                 body = None
-            if (resp.status_code == 429 or not isinstance(body, dict)
-                    or body.get("error") in ("invalid_client", "unauthorized_client")):
-                logger.warning("refresh failed for connection %s: status %s", conn.id, resp.status_code)
-                raise RenewalFailed(f"status {resp.status_code}")
-            if not body.get("access_token"):    # TikTok reports some refusals with HTTP 200
-                logger.warning("refresh refused for connection %s: %s", conn.id, body.get("error"))
+            body = body if isinstance(body, dict) else {}
+            # invalid_grant is how Google and TikTok say the refresh token is expired or
+            # revoked (TikTok sometimes with HTTP 200). Anything else may be our fault.
+            if body.get("error") == "invalid_grant":
+                logger.warning("refresh refused for connection %s: invalid_grant", conn.id)
                 raise ReconnectNeeded("expired")
+            if resp.status_code != 200 or not body.get("access_token"):
+                logger.warning("refresh failed for connection %s: status %s %.40r",
+                               conn.id, resp.status_code, body.get("error"))
+                raise RenewalFailed(f"status {resp.status_code}")
             conn.access_token = body["access_token"]
             conn.expires_at = now + timedelta(seconds=int(body.get("expires_in") or 3600))
             if body.get("refresh_token"):
                 conn.refresh_token = body["refresh_token"]
+                rotated = True
             if body.get("refresh_expires_in"):
                 conn.refresh_expires_at = now + timedelta(seconds=int(body["refresh_expires_in"]))
             return conn.access_token
@@ -189,4 +195,10 @@ async def _renew(bind, conn_id: int) -> str:
                 conn.status, conn.status_reason = "needs_reconnect", exc.reason
             raise
         finally:
-            db.commit()                         # saves any change and releases the lock
+            try:
+                db.commit()                     # saves any change and releases the lock
+            except Exception as exc:
+                if rotated:                     # TikTok has already retired the old one
+                    logger.error("connection %s: the new refresh token could not be saved (%s); "
+                                 "the customer may have to reconnect", conn_id, type(exc).__name__)
+                raise

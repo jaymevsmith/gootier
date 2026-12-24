@@ -13,6 +13,8 @@ Key derivation:
 import base64
 import hashlib
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -43,10 +45,27 @@ def _derive_from_secret_key() -> bytes:
     return base64.urlsafe_b64encode(raw)
 
 
-def _fernet() -> Fernet:
+_pinned: ContextVar[Optional[Fernet]] = ContextVar("pinned_fernet", default=None)
+
+
+@contextmanager
+def pinned_key(db):
+    """Read the key once, on `db`, and use it for everything inside. Otherwise each
+    encrypt and decrypt opens its own database connection, which a caller holding a
+    row lock cannot afford to wait for."""
+    reset = _pinned.set(_fernet(db))
+    try:
+        yield
+    finally:
+        _pinned.reset(reset)
+
+
+def _fernet(db=None) -> Fernet:
     global _cached_fernet, _cached_source
     from services.env_config import get_env  # lazy — breaks circular import
-    explicit = get_env("TOKEN_ENCRYPTION_KEY", "")
+    if db is None and _pinned.get() is not None:
+        return _pinned.get()
+    explicit = get_env("TOKEN_ENCRYPTION_KEY", "", db=db)
     source_marker = explicit or "__derived__"
     if _cached_fernet is None or _cached_source != source_marker:
         if explicit:
