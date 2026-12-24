@@ -60,8 +60,19 @@
 
 {% if connections %}
 <h5 class="mb-3 mt-4">Your connected accounts</h5>
+<style>
+  /* Phones: stack each account so the reconnect sentence gets the full width. */
+  @media (max-width: 720px) {
+    .conn-table thead { display: none; }
+    .conn-table, .conn-table tbody, .conn-table tr, .conn-table td { display: block; width: 100%; }
+    .table-x.conn-table td { border: 0; padding-top: .35rem; padding-bottom: .35rem; text-align: left !important; }
+    .conn-table tr { padding: .75rem 0; border-bottom: 1px solid var(--border, #e4e7ef); }
+    .conn-table tr:last-child { border-bottom: 0; }
+    .conn-table td.conn-extra { display: none; }
+  }
+</style>
 <div class="card-x" style="overflow-x:auto">
-  <table class="table-x">
+  <table class="table-x conn-table">
     <thead>
       <tr>
         <th>Platform</th>
@@ -90,8 +101,8 @@
           </div>
           {% endif %}
         </td>
-        <td class="small-meta font-monospace">{{ c.page_id or '—' }}</td>
-        <td class="small-meta">{{ c.created_at.strftime('%Y-%m-%d') }}</td>
+        <td class="conn-extra small-meta font-monospace">{{ c.page_id or '—' }}</td>
+        <td class="conn-extra small-meta">{{ c.created_at.strftime('%Y-%m-%d') }}</td>
         <td class="text-end">
           <button class="btn btn-soft btn-sm" data-disconnect="{{ c.id }}">
             <i class="fas fa-plug-circle-xmark me-1"></i> Disconnect
