@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 load_dotenv()
@@ -32,23 +33,30 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Gootier", lifespan=lifespan)
 
 
+OLD_HOST = "gootier.jhomeautomation.com"
+NEW_HOST = "https://gootier.biztek.io"
+
+
 @app.middleware("http")
 async def redirect_old_domain(request, call_next):
-    """GET/HEAD-only, and /oauth/ is exempt outright: Meta, LinkedIn, and
-    TikTok's registered OAuth redirect_uris still point at gootier's old
-    jhomeautomation.com host (per HANDOFF.md, deliberately not moved yet),
-    so their callback GETs must land here unredirected or login breaks for
-    all three. Google's APP_URL-derived callback already uses the new host."""
-    host = request.headers.get("host", "").split(":")[0]
-    if (host == "gootier.jhomeautomation.com"
-            and request.method in ("GET", "HEAD")
-            and not request.url.path.startswith("/oauth/")):
-        from fastapi.responses import RedirectResponse
-        target = f"https://gootier.biztek.io{request.url.path}"
+    """Moves GET/HEAD visitors from the old host to the new one.
+
+    OAuth callbacks registered on the old host come through here too. The
+    session cookie is host-only, so a callback handled on the old host is
+    always signed out. Those get a 302 that must never be cached: the URL holds
+    a one-time code. The token exchange still sends the registered old-host
+    redirect_uri, which the platforms only compare as text."""
+    host = request.headers.get("host", "").split(":")[0].lower()
+    if host == OLD_HOST and request.method in ("GET", "HEAD"):
+        target = NEW_HOST + request.url.path
         if request.url.query:
             target += f"?{request.url.query}"
+        if request.url.path.startswith("/oauth/"):
+            return RedirectResponse(target, status_code=302,
+                                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         return RedirectResponse(target, status_code=301)
     return await call_next(request)
+
 
 origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 if origins:
