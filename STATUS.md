@@ -1,6 +1,6 @@
 ---
 phase: testing
-milestone: "Tokens only, no plans: all 11 tasks built, PR open, awaiting Token Service PR #96 + operator steps (2026-12-19)"
+milestone: "2026-12-24: own logo LIVE. | Tokens only, no plans: all 11 tasks built, PR open, awaiting Token Service PR #96 + operator steps (2026-12-19)"
 progress: 90
 tags: [fastapi, sqlalchemy, stripe, fal-ai, anthropic]
 connects_to:
