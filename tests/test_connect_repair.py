@@ -172,7 +172,7 @@ def test_request_urls_are_not_logged_by_the_http_library():
 def test_linkedin_without_a_profile_saves_nothing(web, provider, db):
     def answer(request):
         if "accessToken" in request.url.path:
-            return httpx.Response(200, json={"access_token": "at"})
+            return httpx.Response(200, json={"access_token": "at", "scope": "openid,profile,w_member_social"})
         return httpx.Response(401, json={})
     provider(answer)
     r = web.get("/oauth/linkedin/callback", params=_signed(web, "linkedin"))

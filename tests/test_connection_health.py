@@ -32,7 +32,7 @@ def _env(monkeypatch):
 
 
 def come_back(site, user, platform):
-    return site.get(f"/oauth/{platform}/callback", params={"code": "x", "state": oauth_routes._sign_state(user.id)})
+    return site.get(f"/oauth/{platform}/callback", params={"code": "x", "state": oauth_routes._sign_state(platform, user.id)})
 
 
 def said(resp):

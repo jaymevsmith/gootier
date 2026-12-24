@@ -1,0 +1,25 @@
+{% extends "public_base.html" %}
+{% block title %}Add a file &middot; Gootier{% endblock %}
+{% block page_header %}
+<div class="page-header-row"><div>
+  <h1>{% if state == "done" %}Your file is ready{% elif state == "gone" %}This link has ended{% else %}Add a picture or video{% endif %}</h1>
+</div></div>
+{% endblock %}
+{% block content %}
+<div class="card-x"><div class="card-x-body legal-prose">
+{% if state == "done" %}
+  <p>Go back to your assistant and say it is uploaded. It can use the file now.</p>
+  {% if media.kind == "video" %}<video src="{{ media.url }}" controls preload="metadata" style="max-width:100%"></video>
+  {% else %}<img src="{{ media.url }}" alt="Your uploaded picture" style="max-width:100%">{% endif %}
+{% elif state == "gone" %}
+  <p>Upload links work once, for 30 minutes. Ask your assistant for a new one.</p>
+{% else %}
+  {% if problem %}<div class="alert alert-danger" role="alert">{{ problem }}</div>{% endif %}
+  <form method="post" enctype="multipart/form-data">
+    <label class="form-label" for="file">Choose one file. Videos: MP4 or MOV, up to 300 MB. Pictures: up to 20 MB.</label>
+    <input class="form-control mb-3" id="file" type="file" name="file" accept="image/*,video/mp4,video/quicktime" required>
+    <button class="btn tj-grad-btn" type="submit">Upload</button>
+  </form>
+{% endif %}
+</div></div>
+{% endblock %}

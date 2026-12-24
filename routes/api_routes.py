@@ -1,4 +1,3 @@
-import json
 import logging
 import secrets
 from datetime import datetime
@@ -16,6 +15,7 @@ from database import get_db
 from models import (
     EmailBlast, SocialConnection, SocialPost, User, log_action,
 )
+from services import connections
 from services.ai_generator import generate_campaign
 from services.media import (
     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
@@ -216,19 +216,6 @@ async def list_connections(
     ]
 
 
-def _forget_youtube(db: Session, conn: SocialConnection) -> None:
-    """The privacy page promises that stored YouTube data goes after a disconnect:
-    the channel's name and ID, and the video IDs and links of what was published."""
-    conn.account_name, conn.page_id = "YouTube channel", None
-    for post in db.query(SocialPost).filter(SocialPost.user_id == conn.user_id,
-                                            SocialPost.publish_results.isnot(None)):
-        results = json.loads(post.publish_results)
-        entry = results.get(str(conn.id))
-        if entry:
-            results[str(conn.id)] = {k: entry[k] for k in ("success", "platform") if k in entry}
-            post.publish_results = json.dumps(results)
-
-
 @router.delete("/social/connections/{conn_id}")
 async def disconnect(
     conn_id: int,
@@ -240,12 +227,7 @@ async def disconnect(
     ).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found")
-    conn.is_active = False
-    conn.access_token = ""      # NOT NULL column; the privacy page promises the token is gone
-    conn.refresh_token = None
-    if conn.platform == "youtube":
-        _forget_youtube(db, conn)
-    db.commit()
+    await connections.disconnect(db, conn)
     log_action(db, user, "DELETE", "SocialConnection", str(conn.id))
     return {"ok": True}
 

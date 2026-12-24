@@ -14,6 +14,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from models import MediaFile, MediaUploadLink, User
+from services import file_cleanup
 from services.env_config import get_env
 from services.storage import get_storage
 
@@ -104,8 +105,15 @@ async def store_file(db: Session, user: User, path: str, *, source: str, name: s
                         ext=ext, size_bytes=size, width=info["width"], height=info["height"],
                         duration_seconds=info["duration"], source=source, name=(name or "")[:120],
                         created_at=datetime.utcnow())
-        db.add(row)
-        db.commit()
+        try:
+            db.add(row)
+            db.commit()
+        except Exception:                       # no row, so nothing else would ever remove the bytes
+            db.rollback()
+            file_cleanup.queue(db, key)
+            db.commit()
+            file_cleanup.sweep(db, keys=[key])
+            raise
         db.refresh(row)
         return row
     finally:

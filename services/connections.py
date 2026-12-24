@@ -1,6 +1,7 @@
 """The only code that creates, refreshes, retires or erases a social connection."""
 import asyncio
 import html
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import Iterable, Optional
@@ -8,7 +9,7 @@ from typing import Iterable, Optional
 import httpx
 from sqlalchemy.orm import Session
 
-from models import SocialConnection, User
+from models import SocialConnection, SocialPost, User
 from services.email_utils import send_blast_email
 from services.env_config import get_env
 from services.secrets import pinned_key
@@ -73,6 +74,19 @@ def erase(conn: SocialConnection) -> None:
     conn.status, conn.status_reason = "disconnected", None
 
 
+def _forget_youtube(db: Session, conn: SocialConnection) -> None:
+    """The privacy page promises that stored YouTube data goes after a disconnect:
+    the channel's name and ID, and the video IDs and links of what was published."""
+    conn.account_name, conn.page_id = "YouTube channel", None
+    for post in db.query(SocialPost).filter(SocialPost.user_id == conn.user_id,
+                                            SocialPost.publish_results.isnot(None)):
+        results = json.loads(post.publish_results)
+        entry = results.get(str(conn.id))
+        if entry:
+            results[str(conn.id)] = {k: entry[k] for k in ("success", "platform") if k in entry}
+            post.publish_results = json.dumps(results)
+
+
 async def disconnect(db: Session, conn: SocialConnection) -> None:
     """Ask the platform to cancel the access, then forget it whatever it answered.
     Facebook, Instagram and LinkedIn offer no call for the tokens we hold."""
@@ -84,9 +98,11 @@ async def disconnect(db: Session, conn: SocialConnection) -> None:
                 await client.post(TT_REVOKE, data={"client_key": get_env("TIKTOK_CLIENT_KEY", db=db),
                                                    "client_secret": get_env("TIKTOK_CLIENT_SECRET", db=db),
                                                    "token": conn.access_token})
-    except httpx.HTTPError as exc:
+    except Exception as exc:            # whatever goes wrong, the customer's tokens still go
         logger.warning("revoke failed for connection %s: %s", conn.id, type(exc).__name__)
     erase(conn)
+    if conn.platform == "youtube":
+        _forget_youtube(db, conn)
     db.commit()
 
 

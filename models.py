@@ -284,6 +284,17 @@ class DataDeletionRequest(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class PendingFileDeletion(Base):
+    """A stored file that still has to be removed. No link to a user on purpose:
+    it must outlive the account whose deletion created it."""
+    __tablename__ = "pending_file_deletions"
+
+    id = Column(Integer, primary_key=True)
+    storage_key = Column(String, nullable=False)
+    claimed_at = Column(DateTime, nullable=True)   # last attempt, by any worker
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class EnvConfig(Base):
     """Runtime env-var overrides editable from the admin panel.
 
