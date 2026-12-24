@@ -18,6 +18,9 @@ from services.csrf import CSRFCookieMiddleware
 from services.scheduler import scheduler_loop
 
 logging.basicConfig(level=logging.INFO)
+# At INFO it logs every request URL, and Meta takes the app secret and access
+# tokens in the query string.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 @asynccontextmanager

@@ -1,72 +1,76 @@
 """OAuth-based social-account connections.
 
 One connect-via-login flow per platform. State is HMAC-signed and binds the
-authenticated session to the callback. PKCE-using flows (TikTok) carry
-the code_verifier inside the state so we don't need a session store.
+authenticated session to the callback, for 15 minutes. PKCE is not used:
+every platform here treats Gootier as a confidential web client.
 """
-import base64
+import functools
 import hashlib
 import hmac
+import logging
+import os
 import secrets
+import time
+from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
-from auth import SECRET_KEY, get_current_user
+from auth import SECRET_KEY, get_current_user_optional
 from database import get_db
 from models import SocialConnection, User, log_action
 from services.env_config import get_env
 from services.flash import set_flash
+from services.friendly_connect import ConnectProblem, describe, friendly, reason_for_error
 
 router = APIRouter(prefix="/oauth")
+logger = logging.getLogger("gootier.connect")
 
 
 # --------------------------------------------------------------------------- #
-# State + PKCE helpers (HMAC-signed; verifier embedded for PKCE flows)
+# State helpers (HMAC-signed)
 # --------------------------------------------------------------------------- #
 
-def _sign_state(user_id: int, verifier: str = "") -> str:
-    """State = `<user_id>:<nonce>:<verifier_b64>:<sig>`. verifier may be empty."""
-    nonce = secrets.token_urlsafe(16)
-    vb = base64.urlsafe_b64encode(verifier.encode()).decode().rstrip("=") if verifier else ""
-    payload = f"{user_id}:{nonce}:{vb}"
-    sig = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
-    return f"{payload}:{sig}"
+STATE_SECONDS = 15 * 60
 
 
-def _verify_state(state: str, expected_user_id: int) -> Optional[str]:
-    """Returns the PKCE verifier (empty string if none) on success, or None if invalid."""
-    parts = (state or "").split(":")
-    if len(parts) != 4:
-        return None
-    user_id_str, nonce, vb, sig = parts
-    if not user_id_str.isdigit() or int(user_id_str) != expected_user_id:
-        return None
-    payload = f"{user_id_str}:{nonce}:{vb}"
-    expected_sig = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
-    if not hmac.compare_digest(sig, expected_sig):
-        return None
-    if not vb:
-        return ""
-    try:
-        # urlsafe_b64decode requires correct padding
-        padded = vb + "=" * (-len(vb) % 4)
-        return base64.urlsafe_b64decode(padded.encode()).decode()
-    except Exception:
-        return None
+def _state_signature(payload: str) -> str:
+    return hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
 
 
-def _pkce_pair():
-    """RFC 7636 S256: 43-128-char verifier, SHA-256 challenge, base64url-no-pad."""
-    verifier = secrets.token_urlsafe(64)[:96]
-    challenge = base64.urlsafe_b64encode(
-        hashlib.sha256(verifier.encode()).digest()
-    ).rstrip(b"=").decode()
-    return verifier, challenge
+def _sign_state(purpose: str, user_id: int) -> str:
+    """State = `<purpose>:<user_id>:<issued_at>:<nonce>:<sig>`."""
+    payload = f"{purpose}:{user_id}:{int(time.time())}:{secrets.token_urlsafe(16)}"
+    return f"{payload}:{_state_signature(payload)}"
+
+
+def _state_ok(state: str, purpose: str, expected_user_id: int) -> bool:
+    """False if forged, made for another platform or person, or over 15 minutes old."""
+    payload, _, sig = (state or "").rpartition(":")
+    parts = payload.split(":")
+    if len(parts) != 4 or not hmac.compare_digest(sig.encode(), _state_signature(payload).encode()):
+        return False
+    return (parts[:2] == [purpose, str(expected_user_id)]
+            and 0 <= time.time() - int(parts[2]) <= STATE_SECONDS)
+
+
+def _connect_user(user: Optional[User]) -> User:
+    if user is None:
+        raise ConnectProblem("signed_out")
+    return user
+
+
+def _check_callback(platform: str, user: Optional[User], code: str, state: str, error: str) -> None:
+    """Every connect callback starts here."""
+    user = _connect_user(user)
+    if error:
+        raise ConnectProblem(reason_for_error(error))
+    if not code or not _state_ok(state, platform, user.id):
+        raise ConnectProblem("expired")
 
 
 # --------------------------------------------------------------------------- #
@@ -88,32 +92,33 @@ META_ACCTS  = "https://graph.facebook.com/v19.0/me/accounts"
 
 
 @router.get("/facebook/start")
-async def facebook_start(request: Request, user: User = Depends(get_current_user)):
+@friendly("facebook")
+async def facebook_start(request: Request, user: User = Depends(get_current_user_optional)):
+    user = _connect_user(user)
     app_id = _meta_app_id()
     if not app_id:
-        raise HTTPException(status_code=503, detail="Facebook/Instagram OAuth is not configured")
+        raise ConnectProblem("not_configured")
     params = {
         "client_id": app_id,
         "redirect_uri": _meta_redirect(),
         "scope": META_SCOPES,
         "response_type": "code",
-        "state": _sign_state(user.id),
+        "state": _sign_state("facebook", user.id),
     }
     return RedirectResponse(url=f"{META_DIALOG}?{urlencode(params)}", status_code=303)
 
 
 @router.get("/facebook/callback")
+@friendly("facebook")
 async def facebook_callback(
     request: Request,
     code: str = "",
     state: str = "",
-    user: User = Depends(get_current_user),
+    error: str = "",
+    user: User = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
-    if not code:
-        raise HTTPException(status_code=400, detail="Missing OAuth code")
-    if _verify_state(state, user.id) is None:
-        raise HTTPException(status_code=400, detail="Invalid or forged OAuth state")
+    _check_callback("facebook", user, code, state, error)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         token_resp = await client.get(META_TOKEN, params={
@@ -125,13 +130,13 @@ async def facebook_callback(
         token_resp.raise_for_status()
         user_token = token_resp.json().get("access_token")
         if not user_token:
-            raise HTTPException(status_code=502, detail="No access_token from Meta")
+            raise ConnectProblem("unavailable")
 
         accounts_resp = await client.get(META_ACCTS, params={"access_token": user_token})
         accounts_resp.raise_for_status()
         pages = accounts_resp.json().get("data", []) or []
         if not pages:
-            raise HTTPException(status_code=400, detail="No Facebook Pages found on this account")
+            raise ConnectProblem("no_pages")
 
         # For each page, also try to fetch the linked Instagram Business account.
         ig_targets = []
@@ -244,30 +249,31 @@ LI_SCOPES    = "openid profile email w_member_social"
 
 
 @router.get("/linkedin/start")
-async def linkedin_start(user: User = Depends(get_current_user)):
+@friendly("linkedin")
+async def linkedin_start(user: User = Depends(get_current_user_optional)):
+    user = _connect_user(user)
     if not _li_client_id():
-        raise HTTPException(status_code=503, detail="LinkedIn OAuth is not configured")
+        raise ConnectProblem("not_configured")
     params = {
         "response_type": "code",
         "client_id": _li_client_id(),
         "redirect_uri": _li_redirect(),
         "scope": LI_SCOPES,
-        "state": _sign_state(user.id),
+        "state": _sign_state("linkedin", user.id),
     }
     return RedirectResponse(url=f"{LI_AUTHORIZE}?{urlencode(params)}", status_code=303)
 
 
 @router.get("/linkedin/callback")
+@friendly("linkedin")
 async def linkedin_callback(
     code: str = "",
     state: str = "",
-    user: User = Depends(get_current_user),
+    error: str = "",
+    user: User = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
-    if not code:
-        raise HTTPException(status_code=400, detail="Missing OAuth code")
-    if _verify_state(state, user.id) is None:
-        raise HTTPException(status_code=400, detail="Invalid or forged OAuth state")
+    _check_callback("linkedin", user, code, state, error)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         token_resp = await client.post(
@@ -281,17 +287,20 @@ async def linkedin_callback(
                 "client_secret": _li_client_secret(),
             },
         )
-        if token_resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"LinkedIn token exchange failed: {token_resp.text}")
+        token_resp.raise_for_status()
         token_data = token_resp.json()
         access_token = token_data.get("access_token")
         if not access_token:
-            raise HTTPException(status_code=502, detail="No access_token from LinkedIn")
+            raise ConnectProblem("unavailable")
 
         me_resp = await client.get(LI_USERINFO, headers={"Authorization": f"Bearer {access_token}"})
-        me = me_resp.json() if me_resp.status_code < 400 else {}
+        me_resp.raise_for_status()
+        me = me_resp.json()
         # `sub` is the user's URN id, e.g. "abc123" — full URN is "urn:li:person:abc123"
-        sub = me.get("sub") or "unknown"
+        sub = me.get("sub")
+        if not sub:
+            # Without it nothing can ever be posted, so do not save a connection.
+            raise ConnectProblem("unavailable")
         display = me.get("name") or me.get("email") or sub
 
     existing = db.query(SocialConnection).filter(
@@ -334,15 +343,17 @@ YT_SCOPES    = "https://www.googleapis.com/auth/youtube.upload https://www.googl
 
 
 @router.get("/youtube/start")
-async def youtube_start(user: User = Depends(get_current_user)):
+@friendly("youtube")
+async def youtube_start(user: User = Depends(get_current_user_optional)):
+    user = _connect_user(user)
     if not _yt_client_id():
-        raise HTTPException(status_code=503, detail="YouTube OAuth is not configured")
+        raise ConnectProblem("not_configured")
     params = {
         "client_id": _yt_client_id(),
         "redirect_uri": _yt_redirect(),
         "response_type": "code",
         "scope": YT_SCOPES,
-        "state": _sign_state(user.id),
+        "state": _sign_state("youtube", user.id),
         # access_type=offline + prompt=consent forces Google to return a
         # refresh_token. Without prompt=consent on re-auth Google withholds
         # the refresh_token and breaks scheduled uploads.
@@ -354,19 +365,15 @@ async def youtube_start(user: User = Depends(get_current_user)):
 
 
 @router.get("/youtube/callback")
+@friendly("youtube")
 async def youtube_callback(
     code: str = "",
     state: str = "",
     error: str = "",
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
-    if error:
-        raise HTTPException(status_code=400, detail=f"YouTube OAuth declined: {error}")
-    if not code:
-        raise HTTPException(status_code=400, detail="Missing OAuth code")
-    if _verify_state(state, user.id) is None:
-        raise HTTPException(status_code=400, detail="Invalid or forged OAuth state")
+    _check_callback("youtube", user, code, state, error)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         token_resp = await client.post(
@@ -380,28 +387,24 @@ async def youtube_callback(
                 "grant_type": "authorization_code",
             },
         )
-        if token_resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"YouTube token exchange failed: {token_resp.text}")
+        token_resp.raise_for_status()
         token_data = token_resp.json()
         access_token = token_data.get("access_token")
         refresh_token = token_data.get("refresh_token")
         expires_in = int(token_data.get("expires_in", 3600))
         if not access_token:
-            raise HTTPException(status_code=502, detail="No access_token from Google")
+            raise ConnectProblem("unavailable")
 
         ch_resp = await client.get(
             YT_CHANNELS,
             params={"mine": "true", "part": "snippet"},
             headers={"Authorization": f"Bearer {access_token}"},
         )
-        if ch_resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"YouTube channels.list failed: {ch_resp.text}")
+        ch_resp.raise_for_status()
         items = (ch_resp.json() or {}).get("items") or []
         if not items:
-            raise HTTPException(status_code=400, detail="No YouTube channel found on this account")
+            raise ConnectProblem("no_channel")
 
-
-    from datetime import timedelta
     expires_at = datetime.utcnow() + timedelta(seconds=expires_in - 60)
 
     for ch in items:
@@ -462,7 +465,7 @@ def refresh_youtube_access_token(refresh_token: str) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# TikTok — OAuth 2.0 with PKCE
+# TikTok — OAuth 2.0
 # --------------------------------------------------------------------------- #
 
 def _tt_client_key() -> str:    return get_env("TIKTOK_CLIENT_KEY", "")
@@ -477,34 +480,31 @@ TT_SCOPES    = "user.info.basic,video.upload"
 
 
 @router.get("/tiktok/start")
-async def tiktok_start(user: User = Depends(get_current_user)):
+@friendly("tiktok")
+async def tiktok_start(user: User = Depends(get_current_user_optional)):
+    user = _connect_user(user)
     if not _tt_client_key():
-        raise HTTPException(status_code=503, detail="TikTok OAuth is not configured")
-    verifier, challenge = _pkce_pair()
+        raise ConnectProblem("not_configured")
     params = {
         "client_key": _tt_client_key(),
         "response_type": "code",
         "scope": TT_SCOPES,
         "redirect_uri": _tt_redirect(),
-        "state": _sign_state(user.id, verifier),
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
+        "state": _sign_state("tiktok", user.id),
     }
     return RedirectResponse(url=f"{TT_AUTHORIZE}?{urlencode(params)}", status_code=303)
 
 
 @router.get("/tiktok/callback")
+@friendly("tiktok")
 async def tiktok_callback(
     code: str = "",
     state: str = "",
-    user: User = Depends(get_current_user),
+    error: str = "",
+    user: User = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
-    if not code:
-        raise HTTPException(status_code=400, detail="Missing OAuth code")
-    verifier = _verify_state(state, user.id)
-    if verifier is None:
-        raise HTTPException(status_code=400, detail="Invalid or forged OAuth state")
+    _check_callback("tiktok", user, code, state, error)
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         token_resp = await client.post(
@@ -516,17 +516,15 @@ async def tiktok_callback(
                 "code": code,
                 "grant_type": "authorization_code",
                 "redirect_uri": _tt_redirect(),
-                "code_verifier": verifier,
             },
         )
-        if token_resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"TikTok token exchange failed: {token_resp.text}")
+        token_resp.raise_for_status()
         token_data = token_resp.json()
         access_token = token_data.get("access_token")
         refresh_token = token_data.get("refresh_token")
         open_id = token_data.get("open_id")
         if not access_token or not open_id:
-            raise HTTPException(status_code=502, detail=f"TikTok token response missing required fields: {token_data}")
+            raise ConnectProblem("unavailable")
 
         me_resp = await client.get(
             TT_USERINFO,
@@ -593,29 +591,52 @@ GOOGLE_USERINFO  = "https://openidconnect.googleapis.com/v1/userinfo"
 # profile -> read display name (used as nickname)
 GOOGLE_AUTH_SCOPES = "openid email profile"
 
+# There is no signed-in user to bind the state to, so it is bound to the browser
+# instead. Without this, someone could send a visitor a callback link that signs
+# them into the sender's account.
+GOOGLE_STATE_COOKIE = "g_signin_state"
+_GOOGLE_AGAIN = "Sign-in with Google did not finish. Please try again."
+
+
+def _sign_in_page(handler):
+    """Any unexpected failure ends on the sign-in page, never on an error dump."""
+    @functools.wraps(handler)
+    async def inner(*args, **kwargs):
+        try:
+            return await handler(*args, **kwargs)
+        except Exception as exc:
+            logger.error("google sign-in failed: %s", describe(exc))
+            return _google_auth_fail(kwargs["request"], _GOOGLE_AGAIN)
+    return inner
+
 
 @router.get("/google/start", include_in_schema=False)
-async def google_auth_start():
+@_sign_in_page
+async def google_auth_start(request: Request):
     """Kicks off "Sign in with Google".  Unauthenticated — that's the point."""
     if not _google_auth_client_id():
-        raise HTTPException(status_code=503, detail="Google sign-in is not configured")
-    # _sign_state takes a user_id, but we don't have one yet (we're signing IN).
-    # Pass 0 — the signature still binds the nonce to our SECRET_KEY, so a
-    # forged callback can't be replayed without the secret.
+        return _google_auth_fail(request, "Sign-in with Google is not available right now.")
+    # No user yet (we're signing IN), so user id 0 and a cookie on this browser.
+    state = _sign_state("google", 0)
     params = {
         "client_id": _google_auth_client_id(),
         "redirect_uri": _google_auth_redirect(),
         "response_type": "code",
         "scope": GOOGLE_AUTH_SCOPES,
-        "state": _sign_state(0),
+        "state": state,
         "access_type": "online",            # no refresh token needed — we just want identity
         "include_granted_scopes": "true",
         "prompt": "select_account",         # always show the account picker
     }
-    return RedirectResponse(url=f"{GOOGLE_AUTHORIZE}?{urlencode(params)}", status_code=303)
+    response = RedirectResponse(url=f"{GOOGLE_AUTHORIZE}?{urlencode(params)}", status_code=303)
+    response.set_cookie(GOOGLE_STATE_COOKIE, state, max_age=STATE_SECONDS, path="/oauth/google",
+                        httponly=True, samesite="lax",
+                        secure=os.getenv("ENV", "").lower() in {"prod", "production"})
+    return response
 
 
 @router.get("/google/callback", include_in_schema=False)
+@_sign_in_page
 async def google_auth_callback(
     request: Request,
     code: str = "",
@@ -624,19 +645,21 @@ async def google_auth_callback(
     db: Session = Depends(get_db),
 ):
     """Receives Google's callback, finds-or-creates the User, sets the JWT
-    cookie, and redirects to /dashboard.  Returns 400 on any forged or
-    malformed input so a stray callback URL never auto-creates an account."""
-    from datetime import datetime
+    cookie, and redirects to /dashboard.  Renders the sign-in page with a 400 on
+    any forged or malformed input so a stray callback URL never auto-creates an
+    account."""
     import secrets as _py_secrets
     from auth import create_access_token, hash_password, set_session_cookie
     from services.flash import set_flash
 
     if error:
-        return _google_auth_fail(request, f"Google declined the sign-in: {error}")
-    if not code:
-        return _google_auth_fail(request, "Missing OAuth code from Google.")
-    if _verify_state(state, 0) is None:
-        return _google_auth_fail(request, "Invalid or forged sign-in state.")
+        cancelled = reason_for_error(error) == "cancelled"
+        return _google_auth_fail(
+            request, "Sign-in with Google was cancelled." if cancelled else _GOOGLE_AGAIN)
+    started_here = hmac.compare_digest(
+        state.encode(), request.cookies.get(GOOGLE_STATE_COOKIE, "").encode())
+    if not code or not started_here or not _state_ok(state, "google", 0):
+        return _google_auth_fail(request, "That sign-in link expired. Please try again.")
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         token_resp = await client.post(
@@ -650,23 +673,16 @@ async def google_auth_callback(
                 "grant_type": "authorization_code",
             },
         )
-        if token_resp.status_code >= 400:
-            return _google_auth_fail(
-                request,
-                f"Google token exchange failed ({token_resp.status_code}).  "
-                "If this keeps happening, the redirect URI in Google Cloud Console "
-                "may not match GOOGLE_AUTH_REDIRECT.",
-            )
+        token_resp.raise_for_status()
         access_token = (token_resp.json() or {}).get("access_token")
         if not access_token:
-            return _google_auth_fail(request, "Google returned no access_token.")
+            return _google_auth_fail(request, _GOOGLE_AGAIN)
 
         info_resp = await client.get(
             GOOGLE_USERINFO,
             headers={"Authorization": f"Bearer {access_token}"},
         )
-        if info_resp.status_code >= 400:
-            return _google_auth_fail(request, "Couldn't read your Google profile.")
+        info_resp.raise_for_status()
         info = info_resp.json() or {}
 
     sub = (info.get("sub") or "").strip()
@@ -726,6 +742,7 @@ async def google_auth_callback(
     token = create_access_token(user.id)
     response = RedirectResponse(url="/dashboard", status_code=303)
     set_session_cookie(response, token)
+    response.delete_cookie(GOOGLE_STATE_COOKIE, path="/oauth/google")
     set_flash(
         response,
         "success",
@@ -744,7 +761,7 @@ def _google_auth_fail(request: Request, message: str):
     return _t.TemplateResponse(
         request, "login.html",
         {"error": message, "csrf_token": get_or_create_token(request)},
-        status_code=400,
+        status_code=400, headers={"Cache-Control": "no-store"},
     )
 
 
