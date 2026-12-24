@@ -1,0 +1,76 @@
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 83a9c1d..9d2c2e3 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -5,13 +5,16 @@ from app.mcp_app.server import build_mcp_server, current_customer, open_session
+ from app.models import Customer
+ 
+ 
+-def test_build_mcp_server_registers_all_4_tools():
++def test_build_mcp_server_registers_all_10_tools():
+     server = build_mcp_server()
+     import asyncio
+     tools = asyncio.run(server.list_tools())
+     names = {t.name for t in tools}
+     assert names == {"gootier_draft_campaign", "gootier_list_social_connections",
+-                     "gootier_schedule_post", "gootier_schedule_email_blast"}
++                     "gootier_schedule_post", "gootier_schedule_email_blast",
++                     "gootier_connect_channel", "gootier_upload_link",
++                     "gootier_list_media", "gootier_get_post", "gootier_list_posts",
++                     "gootier_cancel_post"}
+ 
+ 
+ def test_current_customer_resolves_from_the_request_context(db_engine):
+diff --git a/tests/test_tools_gootier.py b/tests/test_tools_gootier.py
+index 383dc3c..cf7e558 100644
+--- a/tests/test_tools_gootier.py
++++ b/tests/test_tools_gootier.py
+@@ -25,7 +25,7 @@ def test_list_social_connections_renders_platform_and_id():
+ def test_schedule_post_renders_a_confirmation_with_status():
+     text = tools_gootier.schedule_post(_customer(), "hello world", [1],
+                                        gootier=FakeGootierClient())
+-    assert "published" in text.lower()
++    assert "going out now" in text and "- facebook (Fake Page): Scheduled" in text
+ 
+ 
+ def test_schedule_email_blast_renders_a_confirmation_with_status():
+@@ -151,3 +151,39 @@ def test_every_tool_sends_true_for_a_verified_customer():
+     client = _Recording()
+     _call_all_four(customer, client)
+     assert [v for _, v in client.sent] == [True, True, True, True]
++
++
++def test_a_refusal_the_way_gootier_really_sends_it():
++    text = tools_gootier.schedule_post(_customer(), "hi", [1], gootier=_refusing(
++        {"detail": {"error": "post_problems", "message": "Instagram needs a picture or a video."}}, 400))
++    assert text == "Instagram needs a picture or a video."
++
++
++def test_the_new_tools_read_as_sentences():
++    who, fake = _customer(), FakeGootierClient()
++    assert "https://gootier.fake.test/connections?connect=linkedin" in tools_gootier.connect_channel(who, "LinkedIn", gootier=fake)
++    assert tools_gootier.connect_channel(who, "myspace", gootier=fake).startswith("platform must be one of")
++    assert "https://gootier.fake.test/u/abc" in tools_gootier.upload_link(who, gootier=fake)
++    assert "- image logo.jpg: https://gootier.fake.test/media/x.jpg" in tools_gootier.list_media(who, gootier=fake)
++    assert "- facebook (Fake Page): Published" in tools_gootier.get_post(who, 7, gootier=fake)
++    assert "Post 1: Fake post" in tools_gootier.list_posts(who, gootier=fake)
++    assert tools_gootier.cancel_post(who, 7, gootier=fake).startswith("Cancelled what had not gone out.")
++
++
++def test_youtube_choices_reach_gootier():
++    seen = {}
++
++    class Recorder(FakeGootierClient):
++        def schedule_post(self, **kw):
++            seen.update(kw)
++            return super().schedule_post(**kw)
++    tools_gootier.schedule_post(_customer(), "hi", [1], gootier=Recorder(), youtube_title="T",
++                                youtube_privacy="public", youtube_made_for_kids="no")
++    assert seen["options"] == {"youtube": {"title": "T", "privacy": "public", "made_for_kids": False}}
++
++
++def test_an_answer_from_an_older_gootier_still_reads():
++    class Old(FakeGootierClient):
++        def schedule_post(self, **kw):
++            return {"id": 5, "status": "published"}
++    assert tools_gootier.schedule_post(_customer(), "hi", [1], gootier=Old()) == "Post 5 is published."

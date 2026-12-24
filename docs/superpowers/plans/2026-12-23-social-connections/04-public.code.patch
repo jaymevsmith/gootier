@@ -1,0 +1,646 @@
+diff --git a/routes/auth_routes.py b/routes/auth_routes.py
+index d2dac13..b430807 100644
+--- a/routes/auth_routes.py
++++ b/routes/auth_routes.py
+@@ -21,6 +21,7 @@ from services.email_utils import send_email_verification, send_password_reset
+ from services.env_config import get_env
+ from services.flash import set_flash
+ from services.handoff import hash_token
++from services.next_page import signed_in_redirect
+ 
+ logger = logging.getLogger("gootier.auth")
+ 
+@@ -83,7 +84,7 @@ async def login_submit(
+         )
+ 
+     token = create_access_token(user.id)
+-    response = RedirectResponse(url="/dashboard", status_code=303)
++    response = signed_in_redirect(request)
+     set_session_cookie(response, token)
+     set_flash(response, "success", f"Welcome back, {user.nickname or user.username}!")
+     log_action(db, user, "LOGIN", "User", str(user.id), detail="Login success")
+@@ -95,7 +96,7 @@ async def login_submit(
+ # Backoffice, never an emailed link a scanner/prefetcher could hit, so
+ # that pattern's justification doesn't apply here.
+ @router.get("/sso/consume")
+-def sso_consume(token: str = "", db: Session = Depends(get_db)):
++def sso_consume(request: Request, token: str = "", db: Session = Depends(get_db)):
+     if not token:
+         return RedirectResponse(url="/login?error=sso", status_code=303)
+ 
+@@ -120,7 +121,7 @@ def sso_consume(token: str = "", db: Session = Depends(get_db)):
+         return RedirectResponse(url="/login?error=sso", status_code=303)
+ 
+     session_token = create_access_token(user.id)
+-    response = RedirectResponse(url="/dashboard", status_code=303)
++    response = signed_in_redirect(request)
+     response.headers["Cache-Control"] = "no-store"
+     set_session_cookie(response, session_token)
+     set_flash(response, "success", f"Welcome, {user.nickname or user.username}!")
+diff --git a/routes/oauth_routes.py b/routes/oauth_routes.py
+index 4824177..0f33946 100644
+--- a/routes/oauth_routes.py
++++ b/routes/oauth_routes.py
+@@ -22,6 +22,7 @@ from database import get_db
+ from models import SocialConnection, User, log_action
+ from services.env_config import get_env
+ from services.flash import set_flash
++from services.next_page import signed_in_redirect
+ from services.friendly_connect import ConnectProblem, friendly, reason_for_error
+ 
+ router = APIRouter(prefix="/oauth")
+@@ -716,7 +717,7 @@ async def google_auth_callback(
+         return _google_auth_fail(request, "This account is disabled.")
+ 
+     token = create_access_token(user.id)
+-    response = RedirectResponse(url="/dashboard", status_code=303)
++    response = signed_in_redirect(request)
+     set_session_cookie(response, token)
+     set_flash(
+         response,
+diff --git a/routes/web_routes.py b/routes/web_routes.py
+index b59174e..44e786d 100644
+--- a/routes/web_routes.py
++++ b/routes/web_routes.py
+@@ -3,24 +3,29 @@ import re
+ from datetime import date, datetime, timedelta
+ 
+ import httpx
+-from fastapi import APIRouter, Depends, Request
++from fastapi import APIRouter, Depends, Form, Request
+ from fastapi.responses import RedirectResponse
+ from fastapi.templating import Jinja2Templates
+ from sqlalchemy.orm import Session
+ 
+-from auth import get_current_user_optional
++from auth import COOKIE_NAME, get_current_user, get_current_user_optional
+ from database import get_db
+ from display import connect_ai_config, install_filters
+ from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
++from services.account_deletion import delete_account
++from services.csrf import get_or_create_token, verify_csrf
+ from services.env_config import get_env
+ from services.flash import set_flash
++from services.next_page import sign_in_first
+ 
+ router = APIRouter()
+ templates = install_filters(Jinja2Templates(directory="templates"))
+ 
+ # Bump this string whenever the privacy or terms copy materially changes — it
+ # renders on both pages and signals to users that the policy was revised.
+-_LEGAL_LAST_UPDATED = "June 10, 2026"
++_LEGAL_LAST_UPDATED = "December 23, 2026"
++# The registered business name, exactly as on the documents given to Meta and Google.
++_OPERATOR = "Biztek.io"
+ 
+ 
+ def _ctx(user: User, **extra) -> dict:
+@@ -28,8 +33,36 @@ def _ctx(user: User, **extra) -> dict:
+ 
+ 
+ @router.get("/")
+-async def root(user: User = Depends(get_current_user_optional)):
+-    return RedirectResponse(url="/dashboard" if user else "/login", status_code=303)
++async def root(request: Request, user: User = Depends(get_current_user_optional)):
++    """The public homepage. App reviewers need a real page here, not a sign-in form."""
++    if user:
++        return RedirectResponse(url="/dashboard", status_code=303)
++    return templates.TemplateResponse(request, "home.html", {"user": None})
++
++
++@router.get("/data-deletion", include_in_schema=False)
++async def data_deletion_page(request: Request, user: User = Depends(get_current_user_optional)):
++    return templates.TemplateResponse(request, "data_deletion.html", {"user": user})
++
++
++@router.post("/profile/delete", include_in_schema=False)
++async def delete_my_account(
++    confirm: str = Form(""),
++    user: User = Depends(get_current_user),
++    db: Session = Depends(get_db),
++    _csrf: None = Depends(verify_csrf),
++):
++    back = RedirectResponse(url="/profile", status_code=303)
++    if confirm.strip() != "DELETE":
++        set_flash(back, "error", "Type DELETE to confirm. Nothing was deleted.")
++        return back
++    if user.has_role("admin"):
++        set_flash(back, "error", "Administrator accounts cannot be deleted here.")
++        return back
++    delete_account(db, user)
++    response = RedirectResponse(url="/", status_code=303)
++    response.delete_cookie(COOKIE_NAME, path="/")
++    return response
+ 
+ 
+ @router.get("/sw.js", include_in_schema=False)
+@@ -59,13 +92,14 @@ async def privacy_page(
+     user: User = Depends(get_current_user_optional),
+ ):
+     """Public privacy policy.  Required by every social OAuth provider's
+-    app-review process — Facebook, Instagram, X, LinkedIn, TikTok, and
++    app-review process — Facebook, Instagram, LinkedIn, TikTok, and
+     YouTube all ask for a privacy URL.  Intentionally unauthenticated, but
+     we still pass `user` so the public layout can swap Sign in → Dashboard
+     when a logged-in user happens to land here."""
+     return templates.TemplateResponse(request, "privacy.html", {
+         "user": user,
+         "updated_date": _LEGAL_LAST_UPDATED,
++        "operator": _OPERATOR,
+     })
+ 
+ 
+@@ -78,6 +112,7 @@ async def terms_page(
+     return templates.TemplateResponse(request, "terms.html", {
+         "user": user,
+         "updated_date": _LEGAL_LAST_UPDATED,
++        "operator": _OPERATOR,
+     })
+ 
+ 
+@@ -98,7 +133,7 @@ async def dashboard(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     connections = db.query(SocialConnection).filter(
+         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
+     ).count()
+@@ -149,7 +184,7 @@ async def connections_page(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     items = db.query(SocialConnection).filter(
+         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
+     ).all()
+@@ -174,7 +209,7 @@ async def compose_page(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     items = db.query(SocialConnection).filter(
+         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
+     ).all()
+@@ -184,7 +219,7 @@ async def compose_page(
+ @router.get("/ai-builder")
+ async def ai_builder_page(request: Request, user: User = Depends(get_current_user_optional)):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     return templates.TemplateResponse(request, "ai_builder.html", _ctx(user))
+ 
+ 
+@@ -195,7 +230,7 @@ async def scheduled_page(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     posts = db.query(SocialPost).filter(
+         SocialPost.user_id == user.id, SocialPost.status == "pending",
+     ).order_by(SocialPost.scheduled_at.asc()).all()
+@@ -240,7 +275,7 @@ async def studio_page(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     from models import MediaJob
+     from services.media import tts_catalog
+     from services.token_wallet import balance_tokens_or_none, to_display
+@@ -268,7 +303,7 @@ async def blasts_page(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     history = db.query(EmailBlast).filter(
+         EmailBlast.user_id == user.id,
+     ).order_by(EmailBlast.created_at.desc()).limit(50).all()
+@@ -282,12 +317,12 @@ async def profile_page(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     connections_count = db.query(SocialConnection).filter(
+         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
+     ).count()
+     return templates.TemplateResponse(request, "profile.html", _ctx(
+-        user, connections_count=connections_count,
++        user, connections_count=connections_count, csrf_token=get_or_create_token(request),
+     ))
+ 
+ 
+@@ -308,7 +343,7 @@ async def calendar_page(
+     db: Session = Depends(get_db),
+ ):
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+ 
+     today = datetime.utcnow().date()
+     anchor = today.replace(day=1)
+@@ -410,12 +445,12 @@ async def _post_handoff(url: str, key: str, body: dict) -> tuple[int, dict]:
+ 
+ 
+ @router.get("/connect-ai")
+-async def connect_ai(user: User = Depends(get_current_user_optional)):
++async def connect_ai(request: Request, user: User = Depends(get_current_user_optional)):
+     """Hand the signed-in Gootier user to the Gootier MCP's /connect page
+     (spec: Biztek-MCP-Server docs/superpowers/specs/
+     2026-12-19-gootier-tools-in-mcp-server-design.md, Piece 2)."""
+     if not user:
+-        return RedirectResponse(url="/login", status_code=303)
++        return sign_in_first(request)
+     base, key = connect_ai_config()
+     back = RedirectResponse(url="/profile", status_code=303)
+     if not base or not key:
+diff --git a/services/account_deletion.py b/services/account_deletion.py
+new file mode 100644
+index 0000000..2aedcc5
+--- /dev/null
++++ b/services/account_deletion.py
+@@ -0,0 +1,41 @@
++"""Deletes a customer's account and everything that belongs to it."""
++from sqlalchemy import delete, select, update
++from sqlalchemy.orm import Session
++
++from database import Base
++from models import User
++
++
++def delete_account(db: Session, user: User) -> None:
++    """Children before parents, then the user, in one transaction.
++
++    Walks the foreign keys instead of a hand-kept list, so a new table cannot be
++    forgotten: a required link to the user (or to a row being deleted) deletes the
++    row, an optional one is cleared. Payment records live with the payment
++    processor and the action log stays, without the name.
++    """
++    user_id = user.id
++    doomed = {"users": select(User.id).where(User.id == user_id)}
++    deletes, clears = [], []
++    for table in Base.metadata.sorted_tables:                   # parents first
++        if table.name == "users":
++            continue
++        for column in table.columns:
++            for fk in column.foreign_keys:
++                parent = doomed.get(fk.column.table.name)
++                if parent is None:
++                    continue
++                if column.nullable:
++                    clears.append((table, column, parent))
++                else:
++                    deletes.append((table, column, parent))
++                    if table.name not in doomed and "id" in table.columns:
++                        doomed[table.name] = select(table.c.id).where(column.in_(parent))
++    logs = Base.metadata.tables["action_logs"]
++    db.execute(update(logs).where(logs.c.user_id == user_id).values(detail=None, user_name=None))
++    for table, column, parent in clears:
++        db.execute(update(table).where(column.in_(parent)).values({column.name: None}))
++    for table, column, parent in reversed(deletes):
++        db.execute(delete(table).where(column.in_(parent)))
++    db.execute(delete(User).where(User.id == user_id))
++    db.commit()
+diff --git a/services/next_page.py b/services/next_page.py
+new file mode 100644
+index 0000000..80c0feb
+--- /dev/null
++++ b/services/next_page.py
+@@ -0,0 +1,24 @@
++"""Remembers the page someone wanted while they sign in, whichever way they do it."""
++from urllib.parse import quote, unquote
++
++from fastapi import Request
++from fastapi.responses import RedirectResponse
++
++from services.token_wallet import safe_return_to
++
++COOKIE = "gootier_next"
++
++
++def sign_in_first(request: Request) -> RedirectResponse:
++    path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
++    response = RedirectResponse(url="/login", status_code=303)
++    response.set_cookie(COOKIE, quote(path, safe=""), max_age=1800, httponly=True, samesite="lax", path="/")
++    return response
++
++
++def signed_in_redirect(request: Request) -> RedirectResponse:
++    """Back to the page they wanted, else the dashboard. Only same-site paths survive."""
++    wanted = safe_return_to(unquote(request.cookies.get(COOKIE, "")))
++    response = RedirectResponse(url=wanted or "/dashboard", status_code=303)
++    response.delete_cookie(COOKIE, path="/")
++    return response
+diff --git a/static/css/design-system.css b/static/css/design-system.css
+index caf4d0c..94ee40b 100644
+--- a/static/css/design-system.css
++++ b/static/css/design-system.css
+@@ -1154,3 +1154,21 @@ body[data-theme="light"] .tok-badge[data-state="zero"] { color: #a11d14; }
+   .tok-badge { transition: none; }
+   .tok-badge.tok-badge-pulse { transform: none; }
+ }
++
++/* Public pages: the header never scrolls away. */
++.public-header { position: sticky; top: 0; z-index: 100; background: var(--g-bg-1); }
++
++/* Public homepage. */
++.home-hero { padding: 3rem 0 2rem; max-width: 44rem; }
++.home-hero h1 { font-size: clamp(2.1rem, 5vw, 3.4rem); line-height: 1.08; letter-spacing: -.02em; text-wrap: balance; }
++.home-lede { font-size: 1.25rem; line-height: 1.6; color: var(--g-text-2); margin: 1rem 0 1.75rem; }
++.home-actions { display: flex; flex-wrap: wrap; gap: .75rem; }
++.home-section { padding: 2rem 0; font-size: 1.0625rem; line-height: 1.65; }
++.home-steps { list-style: none; padding: 0; margin: 1.25rem 0 0; display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem 2.5rem; }
++.home-steps h3 { font-size: 1.2rem; }
++.home-platforms > div { display: grid; grid-template-columns: 9rem 1fr; gap: 1rem; padding: .85rem 0; border-top: 1px solid var(--g-border-soft); }
++.home-platforms dd { margin: 0; }
++@media (max-width: 720px) {
++  .home-steps { grid-template-columns: 1fr; }
++  .home-platforms > div { grid-template-columns: 1fr; gap: .15rem; }
++}
+diff --git a/static/sw.js b/static/sw.js
+index 5c4efe8..b3e839f 100644
+--- a/static/sw.js
++++ b/static/sw.js
+@@ -10,7 +10,7 @@
+  * Bump CACHE_VERSION on every deploy so old assets get purged.
+  */
+ 
+-const CACHE_VERSION = "gootier-v2";
++const CACHE_VERSION = "gootier-v3";
+ const STATIC_CACHE  = `${CACHE_VERSION}-static`;
+ const PAGES_CACHE   = `${CACHE_VERSION}-pages`;
+ 
+diff --git a/templates/data_deletion.html b/templates/data_deletion.html
+new file mode 100644
+index 0000000..fedd870
+--- /dev/null
++++ b/templates/data_deletion.html
+@@ -0,0 +1,39 @@
++{% extends "public_base.html" %}
++{% block title %}Delete your data &middot; Gootier{% endblock %}
++
++{% block page_header %}
++<div class="page-header-row"><div>
++  <div class="eyebrow">Privacy</div>
++  <h1>Delete your data</h1>
++  <p class="lede">You can remove one social account, or everything Gootier holds about you.</p>
++</div></div>
++{% endblock %}
++
++{% block content %}
++<div class="card-x"><div class="card-x-body legal-prose">
++  <h5>Remove one social account</h5>
++  <ol>
++    <li>Sign in and open <a href="/connections">Connections</a>.</li>
++    <li>Choose Disconnect next to the account.</li>
++  </ol>
++  <p>Gootier deletes its access to that account straight away. Posts already published stay on the platform; delete those there.</p>
++
++  <h5>Delete your Gootier account</h5>
++  <ol>
++    <li>Sign in and open <a href="/profile">Profile</a>.</li>
++    <li>Choose Delete my account, type DELETE, and confirm.</li>
++  </ol>
++  <p>This removes your profile, connected accounts, posts, uploads and drafts straight away. It cannot be undone.</p>
++
++  <h5>If you cannot sign in</h5>
++  <p>Email <a href="mailto:support@biztek.io">support@biztek.io</a> from the address on your account and ask for deletion. We finish within 30 days.</p>
++
++  <h5>Remove Gootier on the platform itself</h5>
++  <ul>
++    <li>Facebook and Instagram: Settings, then Apps and websites.</li>
++    <li>YouTube: <a href="https://security.google.com/settings/security/permissions" rel="noopener">Google security settings</a>.</li>
++    <li>LinkedIn: Settings, then Data privacy, then Permitted services.</li>
++    <li>TikTok: Settings and privacy, then Security, then Manage app permissions.</li>
++  </ul>
++</div></div>
++{% endblock %}
+diff --git a/templates/home.html b/templates/home.html
+new file mode 100644
+index 0000000..94ed91f
+--- /dev/null
++++ b/templates/home.html
+@@ -0,0 +1,37 @@
++{% extends "public_base.html" %}
++{% block title %}Gootier &middot; Plan and publish to all your social channels{% endblock %}
++
++{% block page_header %}
++<section class="home-hero">
++  <h1>Write it once. Publish it everywhere you are.</h1>
++  <p class="home-lede">Gootier plans, schedules and publishes your posts to Facebook, Instagram, LinkedIn, YouTube and TikTok, then tells you how each one went.</p>
++  <div class="home-actions">
++    <a class="btn tj-grad-btn" href="/signup">Create your account</a>
++    <a class="btn btn-soft" href="/login">Sign in</a>
++  </div>
++</section>
++{% endblock %}
++
++{% block content %}
++<section class="home-section">
++  <h2>How it works</h2>
++  <ol class="home-steps">
++    <li><h3>Connect your accounts</h3><p>Sign in on each platform's own page and choose what Gootier may post to. We never see your password.</p></li>
++    <li><h3>Add your picture or video</h3><p>Upload it, write your caption, and pick the channels it should go to.</p></li>
++    <li><h3>Post now, or pick a time</h3><p>Schedule a single post or a whole campaign and see it all on one calendar.</p></li>
++    <li><h3>See what happened</h3><p>Every channel reports back with a link to the live post, or the reason it did not go out.</p></li>
++  </ol>
++</section>
++
++<section class="home-section">
++  <h2>What Gootier does with each account</h2>
++  <dl class="home-platforms">
++    <div><dt>Facebook</dt><dd>Publishes posts, pictures and videos to the Pages you choose.</dd></div>
++    <div><dt>Instagram</dt><dd>Publishes pictures and Reels to your professional account.</dd></div>
++    <div><dt>LinkedIn</dt><dd>Publishes posts, pictures and videos to your profile.</dd></div>
++    <div><dt>YouTube</dt><dd>Uploads your videos with the title, visibility and audience you set.</dd></div>
++    <div><dt>TikTok</dt><dd>Sends your video or picture to TikTok, where you finish and post it.</dd></div>
++  </dl>
++  <p>You can disconnect any account at any time, and Gootier forgets its access straight away. Read the <a href="/privacy">Privacy Policy</a>, the <a href="/terms">Terms</a>, and <a href="/data-deletion">how to delete your data</a>.</p>
++</section>
++{% endblock %}
+diff --git a/templates/login.html b/templates/login.html
+index d051329..4a188d1 100644
+--- a/templates/login.html
++++ b/templates/login.html
+@@ -14,6 +14,8 @@
+     {% include "_google_g.html" %}
+     <span>Continue with Google</span>
+   </a>
++  <a href="https://backoffice.biztek.io/services/gootier" class="btn btn-soft w-100 mt-2" role="button">Continue from the Backoffice</a>
++  <p class="sub mt-2 mb-0">Set up through your AI assistant or the Backoffice? Use this one.</p>
+   <div class="auth-divider"><span>or</span></div>
+ 
+   <form method="post" action="/login">
+diff --git a/templates/privacy.html b/templates/privacy.html
+index ee47410..92e2e51 100644
+--- a/templates/privacy.html
++++ b/templates/privacy.html
+@@ -17,9 +17,9 @@
+ 
+     <h5>Who we are</h5>
+     <p>
+-      Gootier is a social-media scheduling and content-creation service operated by
+-      <strong>Biztek.io</strong>.  When this policy uses "we", "us", or "our",
+-      it means Biztek.io acting as the operator of Gootier
++      Gootier is a social-media planning and publishing app operated by
++      <strong>{{ operator }}</strong>.  When this policy uses "we", "us", or "our",
++      it means {{ operator }} acting as the operator of Gootier
+       (<a href="https://gootier.biztek.io">gootier.biztek.io</a>).
+     </p>
+ 
+@@ -52,8 +52,8 @@
+     </ul>
+ 
+     <h5>Information from third parties</h5>
+-    <p>When you connect a social channel (Facebook, Instagram, X, LinkedIn, TikTok, YouTube),
+-       the OAuth provider gives Gootier:</p>
++    <p>When you connect a social channel (Facebook, Instagram, LinkedIn, TikTok, YouTube),
++       you choose what to allow on that platform's own page, and it gives Gootier:</p>
+     <ul>
+       <li>An access token (so we can publish on your behalf), often with a refresh token.</li>
+       <li>The page / account / channel ID you authorized us to post to.</li>
+@@ -62,12 +62,36 @@
+     </ul>
+     <p>OAuth access tokens are encrypted at rest before being written to the database.  You can
+        revoke our access at any time from the <a href="/connections">Connections</a> page or
+-       from the provider's own settings, and the corresponding token row is deleted from our
+-       store.</p>
++       from the provider's own settings. When you disconnect, we delete the access token straight
++       away and ask the platform to cancel it where it offers a way to.</p>
++
++    <h5>What each platform lets us do</h5>
++    <ul>
++      <li><strong>Facebook</strong>: list the Pages you manage, including Pages held in a business portfolio, and
++        publish the posts you create to the Pages you pick.</li>
++      <li><strong>Instagram</strong>: read the name and ID of the professional account linked to your Page, and
++        publish the pictures and Reels you create.</li>
++      <li><strong>LinkedIn</strong>: read your name and email, and publish the posts you create to your profile.</li>
++      <li><strong>YouTube</strong>: read your channel's name and ID and the statistics of videos you published with Gootier, and
++        upload the videos you choose.</li>
++      <li><strong>TikTok</strong>: read your display name and picture, and send or publish the videos and pictures you choose.</li>
++    </ul>
++    <p>We use this access only to do what you ask in Gootier. We do not sell it, use it for advertising, or use it to
++       train AI models, and people at our company do not read it except to fix a problem you report, for security, or when the law requires it.</p>
++
++    <h5>YouTube</h5>
++    <p>Gootier uses YouTube API Services. By connecting a YouTube channel you also agree to the
++       <a href="https://www.youtube.com/t/terms" rel="noopener">YouTube Terms of Service</a>, and Google handles your data under the
++       <a href="http://www.google.com/policies/privacy" rel="noopener">Google Privacy Policy</a>.</p>
++    <p>Gootier's use of information received from Google APIs follows the
++       <a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener">Google API Services User Data Policy</a>,
++       including the Limited Use requirements. You can also remove access in your
++       <a href="https://security.google.com/settings/security/permissions" rel="noopener">Google security settings</a>.
++       We delete stored YouTube data within 7 days of you disconnecting.</p>
+ 
+     <h5>How we use your information</h5>
+     <ul>
+-      <li>To provide the service — schedule and publish posts, send email blasts, render
++      <li>To run Gootier: schedule and publish posts, send email blasts, render
+         videos in the studio, generate AI campaign drafts, deliver push notifications.</li>
+       <li>To bill you and process credit purchases via Stripe.</li>
+       <li>To send transactional emails (account confirmation, password reset, scheduled-post
+@@ -88,7 +112,7 @@
+       <li><strong>fal.ai</strong> — image, video, music, and TTS generation.  Generated assets
+         are stored on fal's CDN and are linked from our database.</li>
+       <li><strong>Social platforms</strong> — when you publish a post, its content is sent to
+-        the platform you authorized (Facebook, Instagram, X, LinkedIn, TikTok, YouTube).</li>
++        the platform you authorized (Facebook, Instagram, LinkedIn, TikTok, YouTube).</li>
+       <li><strong>SMTP provider</strong> — outgoing email delivery for blasts and transactional mail.</li>
+       <li><strong>Legal compliance</strong> — we may disclose information if required by valid
+         legal process or to protect rights, property, or safety.</li>
+@@ -101,8 +125,9 @@
+       <li>Audit / action logs — up to 18 months for security and abuse investigation.</li>
+       <li>Billing records — as long as required by tax and accounting law.</li>
+     </ul>
+-    <p>When you delete your account, we delete or anonymize the above within 30 days, except
+-       where retention is required by law.</p>
++    <p>You can delete your account yourself from your profile. We remove your profile, connected accounts,
++       posts and uploads straight away, except records the law requires us to keep. See
++       <a href="/data-deletion">how to delete your data</a>.</p>
+ 
+     <h5>Your rights</h5>
+     <p>Depending on where you live, you may have the right to access, correct, export, or
+diff --git a/templates/profile.html b/templates/profile.html
+index 082314b..483d9d3 100644
+--- a/templates/profile.html
++++ b/templates/profile.html
+@@ -129,6 +129,19 @@
+     </div>
+   </div>
+ </div>
++
++<div class="card-x mt-4">
++  <div class="card-x-header"><h6>Delete my account</h6></div>
++  <div class="card-x-body">
++    <p>This removes your profile, connected accounts, posts, uploads and drafts straight away. It cannot be undone.</p>
++    <form method="post" action="/profile/delete">
++      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
++      <label class="form-label" for="delete-confirm">Type DELETE to confirm</label>
++      <input class="form-control mb-3" id="delete-confirm" name="confirm" autocomplete="off" required pattern="DELETE">
++      <button type="submit" class="btn btn-danger">Delete my account</button>
++    </form>
++  </div>
++</div>
+ {% endblock %}
+ 
+ {% block scripts %}
+diff --git a/templates/public_base.html b/templates/public_base.html
+index 9899534..be5388c 100644
+--- a/templates/public_base.html
++++ b/templates/public_base.html
+@@ -48,6 +48,8 @@
+     <a href="/privacy">Privacy</a>
+     <span aria-hidden="true">&middot;</span>
+     <a href="/terms">Terms</a>
++    <span aria-hidden="true">&middot;</span>
++    <a href="/data-deletion">Delete your data</a>
+   </div>
+ </footer>
+ 
+diff --git a/templates/terms.html b/templates/terms.html
+index 960c579..39bbe99 100644
+--- a/templates/terms.html
++++ b/templates/terms.html
+@@ -17,7 +17,7 @@
+ 
+     <h5>Acceptance</h5>
+     <p>
+-      These Terms of Service ("Terms") are a contract between you and Biztek.io
++      These Terms of Service ("Terms") are a contract between you and {{ operator }}
+       ("we", "us"), the operator of Gootier
+       (<a href="https://gootier.biztek.io">gootier.biztek.io</a>).
+       By creating an account or using Gootier you agree to these Terms and to our
+@@ -60,12 +60,17 @@
+        agree to follow any applicable disclosure rules when posting AI-generated content.</p>
+ 
+     <h5>Connected social accounts</h5>
+-    <p>When you connect a Facebook, Instagram, X, LinkedIn, TikTok, or YouTube account, you
++    <p>When you connect a Facebook, Instagram, LinkedIn, TikTok, or YouTube account, you
+        authorize Gootier to publish on your behalf using the scopes you grant.  You remain
+        bound by each platform's own terms.  You can disconnect at any time from the
+        <a href="/connections">Connections</a> page; pending scheduled posts to a disconnected
+        account will fail and you will not be charged for the failed publish.</p>
+ 
++    <h5>YouTube</h5>
++    <p>Gootier uses YouTube API Services. By connecting a YouTube channel you also agree to the
++       <a href="https://www.youtube.com/t/terms" rel="noopener">YouTube Terms of Service</a>, and Google handles your data under the
++       <a href="http://www.google.com/policies/privacy" rel="noopener">Google Privacy Policy</a>.</p>
++
+     <h5>Acceptable use</h5>
+     <p>You agree not to use Gootier to:</p>
+     <ul>
+@@ -124,7 +129,7 @@
+        you paid us in the 12 months before the event giving rise to the claim, or (b) USD 50.</p>
+ 
+     <h5>Indemnification</h5>
+-    <p>You agree to indemnify and hold harmless Biztek.io, its officers, contractors,
++    <p>You agree to indemnify and hold harmless {{ operator }}, its officers, contractors,
+        and partners from any claim or demand (including reasonable attorneys' fees) made by
+        any third party arising out of Your Content, your use of the service, or your
+        violation of these Terms or any applicable law.</p>

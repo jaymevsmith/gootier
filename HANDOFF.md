@@ -1366,3 +1366,50 @@ Branch `claude/tokens-only-billing-4ceba8` (built on `origin/main` `555c094`), P
 **Also live on 2026-12-19**, built in another repo:
 - The Backoffice MCP Server's `gootier_*` tools (jhome-mcp-server#138) call `/internal/mcp/*` with
   `MCP_SERVER_INTERNAL_KEY`. That pairing is checked: 422 with the key, 401 with a wrong one.
+
+## Social connections, customer-ready: spec and plan (2026-12-23)
+
+**State: documents only, on branch `claude/affectionate-elgamal-0114fe`, not pushed. Waiting for the user's approval.
+No app code, production setting or developer console was changed.**
+
+- Spec: `docs/superpowers/specs/2026-12-23-social-connections-customer-ready-design.md` (decisions D1 to D8)
+- Plan: `docs/superpowers/plans/2026-12-23-social-connections-customer-ready-plan.md`, with one tests patch and one code patch per
+  task in the folder beside it. Cut against `aa7434e`; MCP Server `cc06198`; Gootier MCP `5b73e75`.
+- Submission pack: `docs/oauth-approvals.md`, rewritten. The old one had wrong hosts, wrong LinkedIn rules, and told us to verify
+  `fal.media` with TikTok, which nobody but its owner can do.
+
+**What is actually broken** (read-only checks of the live container and public pages):
+
+- **Gootier has never published a post.** Production has one, marked `published`, sent to zero channels.
+- **Every connect, and Google sign-in, fails at the callback.** Callbacks land on `gootier.jhomeautomation.com`; the session cookie exists
+  only on `gootier.biztek.io`. Broken since the 2026-10-11 host redirect. Last good connection: 2026-09-26.
+- Two gunicorn workers each run a scheduler and nothing claims a due post, so posts could go out twice.
+- `/admin/env` rows override newer Railway variables: `FAL_API_KEY` (refused; Railway's works), `APP_URL` (old host), and the AI key (refused).
+- `YOUTUBE_OAUTH_REDIRECT` points at `/oauth/google/callback`. Google already accepts `/oauth/youtube/callback` on the old host.
+- `ENV` is unset in production, so cookies lack `Secure`.
+- The three LinkedIn connections are past LinkedIn's 60 days.
+
+**Corrections to earlier entries.** The 2026-10-10 and 2026-10-11 entries are wrong on three points: the YouTube and Google redirects **are**
+set (both to the old host); Google's callback does **not** use the new host; and passing `/oauth/` on to the new host does not break
+sign-in, it repairs it, as long as it is a 302 and not a cached 301.
+
+**Traps found the hard way:**
+
+- `get_env()` without `db`, or saving an encrypted token, opens a second session. On in-memory SQLite, closing it rolls back the first
+  session's unsaved rows, and tests lose data for no visible reason. The plan moves tests to a file database.
+- FastAPI reads a `File()` body before any dependency runs, so a size or sign-in check written as a dependency comes too late.
+- Import `main` before patching `httpx.AsyncClient` in a test, or unrelated imports fail.
+- On a deploy that adds a table, two workers can both run `create_all` and one crashes (`pg_type_typname_nsp_index`). Reproduced on
+  Postgres with today's code; the plan's Task 6 adds a retry.
+- A local Postgres here needs `LC_ALL=C`, `initdb -E UTF8` and unix sockets off.
+- TikTok's inbox endpoint takes no caption. The customer has to paste it, so Gootier shows a Copy button.
+- Meta's "Access Verification" step was retired on 2026-10-09; older guides still list it.
+- The Gootier MCP never shows Gootier's reasons, because they sit under `detail` and it reads the top level. Fixed in the plan, task 13.
+
+**Open:** approval of D1 to D8; Phase 0 settings (owner, no code); Meta Business Verification; console state for all four apps (nobody has
+opened them; the list is in the submission pack). Not tested: any real platform call, S3, or the new pages in a browser.
+
+**Noticed, not part of this:** the Terms still describe subscriptions and credits although Gootier is tokens only. Railway stops
+reading `railway.toml` as config on 2027-01-01.
+
+**To continue:** after approval, start a build session on the plan, beginning with Task 1.

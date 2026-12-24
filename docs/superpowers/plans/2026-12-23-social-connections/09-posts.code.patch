@@ -1,0 +1,1993 @@
+diff --git a/main.py b/main.py
+index ff6738a..0737788 100644
+--- a/main.py
++++ b/main.py
+@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
+ load_dotenv()
+ 
+ from models import init_db  # noqa: E402  (load env first)
+-from routes import admin_routes, auth_routes, internal_routes, media_file_routes, media_routes, meta_callback_routes, oauth_routes, stripe_routes, web_routes
++from routes import admin_routes, auth_routes, internal_routes, media_file_routes, media_routes, meta_callback_routes, oauth_routes, post_routes, stripe_routes, web_routes
+ from routes.api_routes import router as api_router
+ from services.csrf import CSRFCookieMiddleware
+ from services.scheduler import scheduler_loop
+@@ -80,6 +80,7 @@ app.include_router(admin_routes.router)
+ app.include_router(media_routes.router)
+ app.include_router(media_file_routes.router)
+ app.include_router(meta_callback_routes.router)
++app.include_router(post_routes.router)
+ app.include_router(internal_routes.router)
+ app.include_router(api_router)
+ 
+diff --git a/routes/api_routes.py b/routes/api_routes.py
+index 6e9b45c..4e37a2d 100644
+--- a/routes/api_routes.py
++++ b/routes/api_routes.py
+@@ -3,7 +3,7 @@ import secrets
+ from datetime import datetime
+ from typing import List, Optional
+ 
+-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Request
++from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, Request
+ from pydantic import BaseModel, Field
+ from sqlalchemy.orm import Session
+ 
+@@ -13,15 +13,15 @@ from auth import (
+ )
+ from database import get_db
+ from models import (
+-    EmailBlast, SocialConnection, SocialPost, User, log_action,
++    EmailBlast, PostTarget, SocialConnection, SocialPost, User, log_action,
+ )
+-from services import connections
++from services import connections, posts
+ from services.ai_generator import generate_campaign
+ from services.media import (
+     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
+     resolve_model, submit_job,
+ )
+-from services.social_publish import publish_to_connections
++from services.publishing import engine
+ from services.times import to_utc_naive
+ 
+ logger = logging.getLogger("gootier.api")
+@@ -43,6 +43,7 @@ class SocialPostCreate(BaseModel):
+     video_url: Optional[str] = None
+     link_url: Optional[str] = None
+     scheduled_at: Optional[datetime] = None
++    options: dict[str, dict] = Field(default_factory=dict)     # per platform, e.g. {"youtube": {"title": ...}}
+ 
+ 
+ class EmailBlastCreate(BaseModel):
+@@ -232,54 +233,49 @@ async def disconnect(
+     return {"ok": True}
+ 
+ 
++def _my_post(db: Session, user: User, post_id: int) -> SocialPost:
++    post = db.query(SocialPost).filter(SocialPost.id == post_id, SocialPost.user_id == user.id).first()
++    if not post:
++        raise HTTPException(status_code=404, detail="Post not found")
++    return post
++
++
+ @router.post("/social/posts")
+ async def create_post(
+     payload: SocialPostCreate,
++    background: BackgroundTasks,
+     user: User = Depends(require_perm("marketing.social_post")),
+     db: Session = Depends(get_db),
+ ):
+-    if not payload.connection_ids:
+-        # Zero channels would pass the check below (0 == 0) and count as published.
+-        raise HTTPException(status_code=400, detail="Choose at least one channel.")
+-    owned = db.query(SocialConnection).filter(
+-        SocialConnection.id.in_(payload.connection_ids),
+-        SocialConnection.user_id == user.id,
+-        SocialConnection.is_active == True,  # noqa: E712
+-    ).all()
+-    if len(owned) != len(payload.connection_ids):
+-        raise HTTPException(status_code=400, detail="One or more connections invalid")
++    try:
++        post = await posts.create_post(
++            db, user, text=payload.content, connection_ids=payload.connection_ids, image_url=payload.image_url,
++            video_url=payload.video_url, link_url=payload.link_url, scheduled_at=to_utc_naive(payload.scheduled_at),
++            options=payload.options)
++    except posts.PostProblem as exc:
++        raise HTTPException(status_code=400, detail=str(exc))
++    log_action(db, user, "CREATE", "SocialPost", str(post.id))
++    if post.scheduled_at is None:
++        background.add_task(posts.send_now, post.id)
++    return {**posts.describe(db, post), "status": post.status if post.scheduled_at else "publishing"}
+ 
+-    post = SocialPost(
+-        user_id=user.id,
+-        content=payload.content,
+-        image_url=payload.image_url,
+-        video_url=payload.video_url,
+-        link_url=payload.link_url,
+-        connection_ids=",".join(str(c.id) for c in owned),
+-        scheduled_at=to_utc_naive(payload.scheduled_at),
+-        status="pending",
+-    )
+-    db.add(post)
+-    db.commit()
+-    db.refresh(post)
+ 
+-    if not payload.scheduled_at:
+-        results = await publish_to_connections(
+-            owned, post.content,
+-            link_url=post.link_url,
+-            image_url=post.image_url,
+-            video_url=post.video_url,
+-        )
+-        successes = sum(1 for r in results.values() if r.get("success"))
+-        post.status = ("published" if successes == len(owned)
+-                       else "partial" if successes else "failed")
+-        post.published_at = datetime.utcnow()
+-        import json as _json
+-        post.publish_results = _json.dumps({str(k): v for k, v in results.items()})
+-        db.commit()
++@router.get("/social/posts/{post_id}")
++def read_post(post_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
++    return posts.describe(db, _my_post(db, user, post_id))
+ 
+-    log_action(db, user, "CREATE", "SocialPost", str(post.id))
+-    return {"id": post.id, "status": post.status}
++
++@router.post("/social/posts/{post_id}/targets/{target_id}/retry")
++def retry_target(post_id: int, target_id: int, background: BackgroundTasks,
++                 user: User = Depends(get_current_user), db: Session = Depends(get_db)):
++    post = _my_post(db, user, post_id)
++    target = db.query(PostTarget).filter(PostTarget.id == target_id, PostTarget.post_id == post.id).first()
++    if not target:
++        raise HTTPException(status_code=404, detail="Post not found")
++    if not posts.retry(db, post, target):
++        raise HTTPException(status_code=409, detail="This one may already be live, so it cannot be sent again from here. Check the account first.")
++    background.add_task(posts.send_now, post.id)
++    return posts.describe(db, post)
+ 
+ 
+ @router.patch("/social/posts/{post_id}/reschedule")
+@@ -299,8 +295,7 @@ async def reschedule_post(
+     when = to_utc_naive(payload.scheduled_at)
+     if when < datetime.utcnow():
+         raise HTTPException(status_code=400, detail="Cannot reschedule into the past")
+-    post.scheduled_at = when
+-    db.commit()
++    posts.reschedule(db, post, when)
+     log_action(db, user, "UPDATE", "SocialPost", str(post.id),
+                detail=f"Rescheduled to {when.isoformat()}Z")
+     return {"ok": True, "scheduled_at": post.scheduled_at}
+@@ -341,10 +336,8 @@ async def cancel_post(
+     ).first()
+     if not post:
+         raise HTTPException(status_code=404, detail="Post not found")
+-    if post.status != "pending":
+-        raise HTTPException(status_code=400, detail="Only pending posts can be cancelled")
+-    post.status = "cancelled"
+-    db.commit()
++    if not posts.cancel(db, post):
++        raise HTTPException(status_code=400, detail="This post has already been sent.")
+     return {"ok": True}
+ 
+ 
+@@ -519,6 +512,14 @@ async def ai_schedule(
+         ).all()
+         if len(owned) != len(payload.connection_ids):
+             raise HTTPException(status_code=400, detail="One or more connections invalid")
++        platforms = {c.platform for c in owned}
++        if "youtube" in platforms:
++            raise HTTPException(status_code=400, detail="Post to YouTube from Compose, where you can set the title and audience.")
++        makes = payload.media or MediaScheduleSettings()
++        for i in payload.items:
++            has_media = i.image_url or (makes.generate_images and i.image_prompt) or (makes.generate_videos and i.video_prompt)
++            if i.kind == "social_post" and not has_media and platforms & {"instagram", "tiktok"}:
++                raise HTTPException(status_code=400, detail="Instagram and TikTok need a picture or video on every post. Turn on AI images, or untick those channels.")
+ 
+     if needs_email:
+         if not payload.recipients:
+@@ -627,6 +628,7 @@ async def ai_schedule(
+                 else:
+                     post.video_job_id = job.id
+                     enqueued_video_jobs += 1
++            engine.create_targets(db, post, owned, {})
+ 
+         elif item.kind == "email_blast":
+             db.add(EmailBlast(
+diff --git a/routes/internal_routes.py b/routes/internal_routes.py
+index d0ff1e0..837cda6 100644
+--- a/routes/internal_routes.py
++++ b/routes/internal_routes.py
+@@ -10,9 +10,9 @@ import logging
+ import re
+ import secrets
+ from datetime import datetime
+-from typing import List
++from typing import List, Literal
+ 
+-from fastapi import APIRouter, Depends, Header, HTTPException, Response
++from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Response
+ from pydantic import BaseModel, Field
+ from sqlalchemy import func
+ from sqlalchemy.exc import IntegrityError
+@@ -20,13 +20,13 @@ from sqlalchemy.orm import Session
+ 
+ from auth import hash_password
+ from database import get_db
+-from models import EmailBlast, HandoffToken, SocialConnection, SocialPost, User, log_action
++from models import EmailBlast, HandoffToken, MediaFile, SocialConnection, SocialPost, User, log_action
+ from routes.oauth_routes import _unique_username_from_email
+ from services.ai_generator import generate_campaign
+ from services.env_config import get_env
+ from services.email_utils import send_blast_email
+ from services.handoff import generate_token, hash_token, default_expiry
+-from services.social_publish import publish_to_connections
++from services import media_library, posts
+ from services.times import MissingZone, to_utc_naive
+ from services import token_wallet
+ 
+@@ -239,8 +239,10 @@ def mcp_social_connections(req: SocialConnectionsRequest, response: Response,
+         SocialConnection.user_id == user.id,
+         SocialConnection.is_active == True,  # noqa: E712
+     ).all()
++    base = get_env("APP_URL", "").rstrip("/")
+     return {"connections": [
+-        {"id": c.id, "platform": c.platform, "display_name": c.account_name}
++        {"id": c.id, "platform": c.platform, "display_name": c.account_name, "status": c.status,
++         "reconnect_url": f"{base}/connections?connect={c.platform}" if c.status == "needs_reconnect" else None}
+         for c in conns
+     ]}
+ 
+@@ -252,63 +254,89 @@ class SchedulePostRequest(_McpIdentityRequest):
+     video_url: str | None = None
+     link_url: str | None = None
+     scheduled_at: datetime | None = None
++    options: dict[str, dict] = Field(default_factory=dict)
+ 
+ 
+ @router.post("/internal/mcp/schedule-post", dependencies=[Depends(require_mcp_internal_key)])
+-async def mcp_schedule_post(req: SchedulePostRequest, response: Response,
++async def mcp_schedule_post(req: SchedulePostRequest, response: Response, background: BackgroundTasks,
+                             db: Session = Depends(get_db)) -> dict:
+     response.headers["Cache-Control"] = "no-store"
+     user = _resolve_mcp_identity(db, req)
++    # TikTok wants the person, not an assistant, to choose who sees a post. Drop anything sent for it.
++    options = {k: v for k, v in req.options.items() if k != "tiktok"}
++    try:
++        post = await posts.create_post(
++            db, user, text=req.content, connection_ids=req.connection_ids, image_url=req.image_url,
++            video_url=req.video_url, link_url=req.link_url, scheduled_at=_utc(req.scheduled_at), options=options)
++    except posts.PostProblem as exc:
++        raise HTTPException(status_code=400, detail={"error": exc.code, "message": str(exc)})
++    log_action(db, user, "CREATE", "SocialPost", str(post.id), detail="via MCP")
++    if post.scheduled_at is None:
++        background.add_task(posts.send_now, post.id)
++    return {**posts.describe(db, post), "status": post.status if post.scheduled_at else "publishing"}
+ 
+-    if not req.connection_ids:
+-        # Without this, an empty list passes ownership vacuously (0 == 0)
+-        # and, when unscheduled, publish_to_connections([]) returns {} --
+-        # successes (0) == len(owned) (0) reads as "published" with zero
+-        # connections actually posted to. A false success is worse than a
+-        # refusal here.
+-        raise HTTPException(status_code=400,
+-                            detail={"error": "invalid_connections",
+-                                    "message": "connection_ids must not be empty"})
+ 
+-    owned = db.query(SocialConnection).filter(
+-        SocialConnection.id.in_(req.connection_ids),
+-        SocialConnection.user_id == user.id,
+-        SocialConnection.is_active == True,  # noqa: E712
+-    ).all()
+-    if len(owned) != len(req.connection_ids):
+-        raise HTTPException(status_code=400,
+-                            detail={"error": "invalid_connections",
+-                                    "message": "One or more connections invalid"})
++class ConnectLinkRequest(_McpIdentityRequest):
++    platform: Literal["facebook", "instagram", "linkedin", "youtube", "tiktok"]
+ 
+-    post = SocialPost(
+-        user_id=user.id,
+-        content=req.content,
+-        image_url=req.image_url,
+-        video_url=req.video_url,
+-        link_url=req.link_url,
+-        connection_ids=",".join(str(c.id) for c in owned),
+-        scheduled_at=_utc(req.scheduled_at),
+-        status="pending",
+-    )
+-    db.add(post)
+-    db.commit()
+-    db.refresh(post)
+ 
+-    if not req.scheduled_at:
+-        results = await publish_to_connections(
+-            owned, post.content, link_url=post.link_url,
+-            image_url=post.image_url, video_url=post.video_url,
+-        )
+-        successes = sum(1 for r in results.values() if r.get("success"))
+-        post.status = ("published" if successes == len(owned)
+-                       else "partial" if successes else "failed")
+-        post.published_at = datetime.utcnow()
+-        import json as _json
+-        post.publish_results = _json.dumps({str(k): v for k, v in results.items()})
+-        db.commit()
++@router.post("/internal/mcp/connect-link", dependencies=[Depends(require_mcp_internal_key)])
++def mcp_connect_link(req: ConnectLinkRequest, response: Response, db: Session = Depends(get_db)) -> dict:
++    response.headers["Cache-Control"] = "no-store"
++    _resolve_mcp_identity(db, req)
++    return {"url": f"{get_env('APP_URL', '').rstrip('/')}/connections?connect={req.platform}"}
+ 
+-    log_action(db, user, "CREATE", "SocialPost", str(post.id), detail="via MCP")
+-    return {"id": post.id, "status": post.status}
++
++@router.post("/internal/mcp/upload-link", dependencies=[Depends(require_mcp_internal_key)])
++def mcp_upload_link(req: EnsureAccountRequest, response: Response, db: Session = Depends(get_db)) -> dict:
++    response.headers["Cache-Control"] = "no-store"
++    _, url = media_library.new_upload_link(db, _resolve_mcp_identity(db, req))
++    return {"url": url, "minutes": media_library.UPLOAD_LINK_MINUTES}
++
++
++@router.post("/internal/mcp/media", dependencies=[Depends(require_mcp_internal_key)])
++def mcp_media(req: EnsureAccountRequest, response: Response, db: Session = Depends(get_db)) -> dict:
++    response.headers["Cache-Control"] = "no-store"
++    user = _resolve_mcp_identity(db, req)
++    rows = db.query(MediaFile).filter(MediaFile.user_id == user.id, MediaFile.deleted_at.is_(None)).order_by(
++        MediaFile.id.desc()).limit(20).all()
++    return {"files": [{"kind": m.kind, "name": m.name or "", "url": media_library.public_url(m, db),
++                       "seconds": m.duration_seconds} for m in rows]}
++
++
++class PostRequest(_McpIdentityRequest):
++    post_id: int
++
++
++def _mcp_post(db: Session, req: PostRequest) -> SocialPost:
++    user = _resolve_mcp_identity(db, req)
++    post = db.query(SocialPost).filter(SocialPost.id == req.post_id, SocialPost.user_id == user.id).first()
++    if not post:
++        raise HTTPException(status_code=404, detail={"error": "post_not_found", "message": "There is no post with that number in this Gootier account."})
++    return post
++
++
++@router.post("/internal/mcp/post", dependencies=[Depends(require_mcp_internal_key)])
++def mcp_post(req: PostRequest, response: Response, db: Session = Depends(get_db)) -> dict:
++    response.headers["Cache-Control"] = "no-store"
++    return posts.describe(db, _mcp_post(db, req))
++
++
++@router.post("/internal/mcp/posts", dependencies=[Depends(require_mcp_internal_key)])
++def mcp_posts(req: EnsureAccountRequest, response: Response, db: Session = Depends(get_db)) -> dict:
++    response.headers["Cache-Control"] = "no-store"
++    user = _resolve_mcp_identity(db, req)
++    rows = db.query(SocialPost).filter(SocialPost.user_id == user.id).order_by(SocialPost.id.desc()).limit(20).all()
++    return {"posts": [posts.describe(db, p) for p in rows]}
++
++
++@router.post("/internal/mcp/cancel-post", dependencies=[Depends(require_mcp_internal_key)])
++def mcp_cancel_post(req: PostRequest, response: Response, db: Session = Depends(get_db)) -> dict:
++    response.headers["Cache-Control"] = "no-store"
++    post = _mcp_post(db, req)
++    if not posts.cancel(db, post):
++        raise HTTPException(status_code=409, detail={"error": "already_sent", "message": "That post has already been sent, so it can no longer be cancelled."})
++    return posts.describe(db, post)
+ 
+ 
+ class ScheduleEmailBlastRequest(_McpIdentityRequest):
+diff --git a/routes/oauth_routes.py b/routes/oauth_routes.py
+index 9518ac7..5d75e41 100644
+--- a/routes/oauth_routes.py
++++ b/routes/oauth_routes.py
+@@ -16,12 +16,13 @@ from urllib.parse import urlencode
+ import httpx
+ from fastapi import APIRouter, Depends, HTTPException, Request
+ from fastapi.responses import RedirectResponse
+-from sqlalchemy.orm import Session
++from sqlalchemy.orm import Session, object_session
+ 
+ from auth import SECRET_KEY, get_current_user_optional
+ from database import get_db
+ from models import User, log_action
+ from services import connections, meta_graph
++from services.platform_cards import open_platforms
+ from services.env_config import get_env
+ from services.flash import set_flash
+ from services.next_page import signed_in_redirect
+@@ -68,9 +69,11 @@ def _connected(db: Session, user: User, platform: str, names: list[str]) -> Redi
+     return response
+ 
+ 
+-def _connect_user(user: Optional[User]) -> User:
++def _connect_user(user: Optional[User], platform: str = "") -> User:
+     if user is None:
+         raise ConnectProblem("signed_out")
++    if platform and platform not in open_platforms(object_session(user), user):
++        raise ConnectProblem("not_configured")
+     return user
+ 
+ 
+@@ -95,7 +98,7 @@ def _meta_redirect() -> str:
+ @router.get("/facebook/start")
+ @friendly("facebook")
+ async def facebook_start(user: User = Depends(get_current_user_optional), db: Session = Depends(get_db)):
+-    user = _connect_user(user)
++    user = _connect_user(user, "facebook")
+     if not _meta_app_id():
+         raise ConnectProblem("not_configured")
+     params = {"client_id": _meta_app_id(), "redirect_uri": _meta_redirect(), "response_type": "code",
+@@ -163,7 +166,7 @@ LI_SCOPES    = "openid profile email w_member_social"
+ @router.get("/linkedin/start")
+ @friendly("linkedin")
+ async def linkedin_start(user: User = Depends(get_current_user_optional)):
+-    user = _connect_user(user)
++    user = _connect_user(user, "linkedin")
+     if not _li_client_id():
+         raise ConnectProblem("not_configured")
+     params = {
+@@ -224,7 +227,7 @@ YT_SCOPES    = "https://www.googleapis.com/auth/youtube.upload https://www.googl
+ @router.get("/youtube/start")
+ @friendly("youtube")
+ async def youtube_start(user: User = Depends(get_current_user_optional)):
+-    user = _connect_user(user)
++    user = _connect_user(user, "youtube")
+     if not _yt_client_id():
+         raise ConnectProblem("not_configured")
+     params = {
+@@ -280,25 +283,6 @@ async def youtube_callback(
+     return _connected(db, user, "youtube", names)
+ 
+ 
+-# Needed by services/social_publish.py for the refresh-token dance
+-def refresh_youtube_access_token(refresh_token: str) -> dict:
+-    """Synchronous helper — used by the scheduler's publish path. Returns the
+-    full token-endpoint response (caller persists the new access_token +
+-    expires_at)."""
+-    import httpx as _httpx
+-    resp = _httpx.post(
+-        YT_TOKEN, timeout=20.0,
+-        data={
+-            "refresh_token": refresh_token,
+-            "client_id": _yt_client_id(),
+-            "client_secret": _yt_client_secret(),
+-            "grant_type": "refresh_token",
+-        },
+-    )
+-    resp.raise_for_status()
+-    return resp.json()
+-
+-
+ # --------------------------------------------------------------------------- #
+ # TikTok — OAuth 2.0
+ # --------------------------------------------------------------------------- #
+@@ -316,7 +300,7 @@ TT_USERINFO  = "https://open.tiktokapis.com/v2/user/info/"
+ @router.get("/tiktok/start")
+ @friendly("tiktok")
+ async def tiktok_start(user: User = Depends(get_current_user_optional)):
+-    user = _connect_user(user)
++    user = _connect_user(user, "tiktok")
+     if not _tt_client_key():
+         raise ConnectProblem("not_configured")
+     params = {
+diff --git a/routes/post_routes.py b/routes/post_routes.py
+new file mode 100644
+index 0000000..9cb7c09
+--- /dev/null
++++ b/routes/post_routes.py
+@@ -0,0 +1,129 @@
++"""The Posts page and the TikTok approval screen."""
++from datetime import datetime
++from typing import Optional
++
++import httpx
++from fastapi import APIRouter, Depends, Form, HTTPException, Request
++from fastapi.responses import RedirectResponse
++from fastapi.templating import Jinja2Templates
++from sqlalchemy.orm import Session
++
++from auth import get_current_user_optional
++from database import get_db
++from display import install_filters
++from models import EmailBlast, PostTarget, SocialConnection, SocialPost, User, log_action
++from services import posts
++from services.connections import ReconnectNeeded, fresh_token
++from services.csrf import get_or_create_token, verify_csrf
++from services.flash import set_flash
++from services.media_library import find_owned
++from services.next_page import sign_in_first
++from services.publishing import tiktok
++
++router = APIRouter()
++templates = install_filters(Jinja2Templates(directory="templates"))
++
++TABS = {
++    "upcoming": ("Upcoming", PostTarget.status.in_(("queued", "publishing", "processing"))),
++    "needs-you": ("Needs you", (PostTarget.status == "needs_approval") | (PostTarget.error_code == "reconnect")),
++    "published": ("Published", PostTarget.status.in_(("published", "delivered"))),
++    "failed": ("Failed", PostTarget.status == "failed"),
++}
++
++
++@router.get("/scheduled")
++def posts_page(request: Request, tab: str = "upcoming", user: User = Depends(get_current_user_optional), db: Session = Depends(get_db)):
++    if not user:
++        return sign_in_first(request)
++    tab = tab if tab in TABS else "upcoming"
++
++    def matching(rule):
++        return db.query(SocialPost).filter(SocialPost.user_id == user.id,
++                                           SocialPost.id.in_(db.query(PostTarget.post_id).filter(rule)))
++    blasts = db.query(EmailBlast).filter(EmailBlast.user_id == user.id, EmailBlast.status == "pending").order_by(
++        EmailBlast.scheduled_at.asc()).all()
++    tabs = [{"key": key, "label": label, "count": matching(rule).count() + (len(blasts) if key == "upcoming" else 0)}
++            for key, (label, rule) in TABS.items()]
++    found = matching(TABS[tab][1])
++    order = SocialPost.scheduled_at.asc() if tab == "upcoming" else SocialPost.id.desc()
++    return templates.TemplateResponse(request, "scheduled.html", {
++        "user": user, "tab": tab, "tabs": tabs, "posts": [posts.describe(db, p) for p in found.order_by(order).limit(100)],
++        "blasts": blasts if tab == "upcoming" else []})
++
++
++def _waiting(db: Session, user: User, post_id: int, target_id: int):
++    row = db.query(PostTarget, SocialPost, SocialConnection).join(SocialPost, SocialPost.id == PostTarget.post_id).join(
++        SocialConnection, SocialConnection.id == PostTarget.connection_id).filter(
++        PostTarget.id == target_id, PostTarget.post_id == post_id, SocialPost.user_id == user.id,
++        PostTarget.platform == "tiktok").first()
++    if not row:
++        raise HTTPException(status_code=404, detail="Post not found")
++    return row
++
++
++def _leave(kind: str, message: str, url: str = "/scheduled?tab=needs-you") -> RedirectResponse:
++    response = RedirectResponse(url=url, status_code=303)
++    set_flash(response, kind, message)
++    return response
++
++
++async def _account(db: Session, conn: SocialConnection):
++    """(what TikTok says about the account right now, None) or (None, a redirect that explains)."""
++    try:
++        info, code = await tiktok.creator_info(await fresh_token(db, conn.id))
++        if info:
++            return info, None
++        return None, _leave("error", tiktok.refusal(code).message)
++    except ReconnectNeeded:
++        return None, _leave("error", "TikTok needs to be connected again first.", "/connections?connect=tiktok")
++    except httpx.HTTPError:
++        return None, _leave("error", "TikTok is not answering. Please try again in a few minutes.")
++
++
++def _screen(request, user, post, target, conn, info, video, choices, problems, status=200):
++    return templates.TemplateResponse(request, "tiktok_approve.html", {
++        "user": user, "post": post, "target": target, "conn": conn, "info": info, "video": video, "choices": choices,
++        "problems": problems, "now": datetime.utcnow, "csrf_token": get_or_create_token(request)}, status_code=status)
++
++
++@router.get("/posts/{post_id}/tiktok/{target_id}")
++async def approve_page(post_id: int, target_id: int, request: Request,
++                       user: User = Depends(get_current_user_optional), db: Session = Depends(get_db)):
++    if not user:
++        return sign_in_first(request)
++    target, post, conn = _waiting(db, user, post_id, target_id)
++    if target.status != "needs_approval":
++        return _leave("info", "This post does not need approval any more.", "/scheduled")
++    info, away = await _account(db, conn)
++    if away:
++        return away
++    video = find_owned(db, user.id, post.video_url or "")
++    return _screen(request, user, post, target, conn, info, video, {}, [])
++
++
++@router.post("/posts/{post_id}/tiktok/{target_id}")
++async def approve(post_id: int, target_id: int, request: Request, title: str = Form("", max_length=2200),
++                  privacy_level: str = Form(""), allow_comment: Optional[str] = Form(None), allow_duet: Optional[str] = Form(None),
++                  allow_stitch: Optional[str] = Form(None), disclose: Optional[str] = Form(None),
++                  your_brand: Optional[str] = Form(None), branded_content: Optional[str] = Form(None),
++                  ai_generated: Optional[str] = Form(None), user: User = Depends(get_current_user_optional),
++                  db: Session = Depends(get_db), _csrf: None = Depends(verify_csrf)):
++    if not user:
++        return sign_in_first(request)
++    target, post, conn = _waiting(db, user, post_id, target_id)
++    info, away = await _account(db, conn)
++    if away:
++        return away
++    choices = {"title": title.strip(), "privacy_level": privacy_level, "disclose": bool(disclose),
++               "your_brand": bool(your_brand), "branded_content": bool(branded_content), "ai_generated": bool(ai_generated),
++               "allow_comment": bool(allow_comment) and not info.get("comment_disabled"),
++               "allow_duet": bool(allow_duet) and not info.get("duet_disabled"),
++               "allow_stitch": bool(allow_stitch) and not info.get("stitch_disabled")}
++    video = find_owned(db, user.id, post.video_url or "")
++    problems = tiktok.approval_problems(choices, info, video)
++    if problems:
++        return _screen(request, user, post, target, conn, info, video, choices, problems, 422)
++    if not posts.approve(db, post, target, choices):
++        return _leave("info", "This post does not need approval any more.", "/scheduled")
++    log_action(db, user, "APPROVE", "SocialPost", str(post.id), detail="TikTok")
++    return _leave("success", "Approved. TikTok can take a few minutes to show the post after it goes out.", "/scheduled")
+diff --git a/routes/web_routes.py b/routes/web_routes.py
+index 050f494..37c774e 100644
+--- a/routes/web_routes.py
++++ b/routes/web_routes.py
+@@ -18,6 +18,7 @@ from services.csrf import get_or_create_token, verify_csrf
+ from services.env_config import get_env
+ from services.flash import set_flash
+ from services.next_page import sign_in_first
++from services.platform_cards import cards
+ 
+ router = APIRouter()
+ templates = install_filters(Jinja2Templates(directory="templates"))
+@@ -191,21 +192,8 @@ async def connections_page(
+ ):
+     if not user:
+         return sign_in_first(request)
+-    items = db.query(SocialConnection).filter(
+-        SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
+-    ).all()
+-    # Tell the template which OAuth flows are configured so we can grey out
+-    # the rest (with a hint pointing the admin at /admin/env).
+-    from services.env_config import get_env
+-    platform_status = {
+-        "meta_configured":     bool(get_env("META_APP_ID")),
+-        "linkedin_configured": bool(get_env("LINKEDIN_CLIENT_ID")),
+-        "tiktok_configured":   bool(get_env("TIKTOK_CLIENT_KEY")),
+-        "youtube_configured":  bool(get_env("YOUTUBE_CLIENT_ID")),
+-    }
+     return templates.TemplateResponse(request, "connections.html", _ctx(
+-        user, connections=items, platform_status=platform_status,
+-    ))
++        user, platforms=cards(db, user), wanted=request.query_params.get("connect", "")))
+ 
+ 
+ @router.get("/compose")
+@@ -229,25 +217,6 @@ async def ai_builder_page(request: Request, user: User = Depends(get_current_use
+     return templates.TemplateResponse(request, "ai_builder.html", _ctx(user))
+ 
+ 
+-@router.get("/scheduled")
+-async def scheduled_page(
+-    request: Request,
+-    user: User = Depends(get_current_user_optional),
+-    db: Session = Depends(get_db),
+-):
+-    if not user:
+-        return sign_in_first(request)
+-    posts = db.query(SocialPost).filter(
+-        SocialPost.user_id == user.id, SocialPost.status == "pending",
+-    ).order_by(SocialPost.scheduled_at.asc()).all()
+-    blasts = db.query(EmailBlast).filter(
+-        EmailBlast.user_id == user.id, EmailBlast.status == "pending",
+-    ).order_by(EmailBlast.scheduled_at.asc()).all()
+-    return templates.TemplateResponse(request, "scheduled.html", _ctx(
+-        user, posts=posts, blasts=blasts,
+-    ))
+-
+-
+ @router.get("/calendar/{token}.ics")
+ async def calendar_feed(token: str, db: Session = Depends(get_db)):
+     """Per-user iCalendar feed. Token in the URL path is the only auth —
+diff --git a/services/platform_cards.py b/services/platform_cards.py
+new file mode 100644
+index 0000000..2c6350a
+--- /dev/null
++++ b/services/platform_cards.py
+@@ -0,0 +1,65 @@
++"""What the Connections page says about each platform."""
++from datetime import datetime, timedelta
++from pathlib import Path
++
++from sqlalchemy.orm import Session
++
++from models import SocialConnection, User
++from services.connections import NOTICE_DAYS, lapses_at
++from services.env_config import get_env
++
++META_STEPS = [
++    "Make sure you manage a Facebook Page. Gootier posts to Pages, not personal profiles.",
++    "For Instagram, switch the account to Business or Creator and link it to that Page.",
++    "Choose Connect, sign in to Facebook, and pick the Page and the Instagram account.",
++    "Leave every permission on, then finish.",
++]
++PLATFORMS = [
++    ("facebook", "Facebook", "fab fa-facebook", "META_APP_ID", "/oauth/facebook/start",
++     "Posts, pictures and videos on the Pages you manage.", META_STEPS),
++    ("instagram", "Instagram", "fab fa-instagram", "META_APP_ID", "/oauth/facebook/start",
++     "Pictures and Reels on a Business or Creator account. Connects together with Facebook.", META_STEPS),
++    ("linkedin", "LinkedIn", "fab fa-linkedin", "LINKEDIN_CLIENT_ID", "/oauth/linkedin/start",
++     "Posts, pictures and videos on your personal profile. Company Pages are not available yet.",
++     ["Choose Connect and sign in to LinkedIn.", "Choose Allow.", "LinkedIn asks you to do this again every 60 days. We email you a week before."]),
++    ("youtube", "YouTube", "fab fa-youtube", "YOUTUBE_CLIENT_ID", "/oauth/youtube/start",
++     "Videos on your channel, with the title and audience you choose. By connecting you agree to the YouTube Terms of Service.",
++     ["Make sure your Google account has a YouTube channel.", "Choose Connect and pick that account.", "Leave both YouTube boxes ticked, then continue."]),
++    ("tiktok", "TikTok", "fab fa-tiktok", "TIKTOK_CLIENT_KEY", "/oauth/tiktok/start",
++     "Videos and pictures sent to your TikTok, where you finish and post them.",
++     ["Choose Connect and sign in to TikTok.", "Leave every permission on and choose Continue.", "When a post is due, open TikTok and tap the notification to post it."]),
++]
++VIDEO = {"facebook": "meta", "instagram": "meta"}
++
++
++def open_platforms(db: Session, user: User) -> set[str]:
++    """Platforms customers may connect. The rest say Coming soon, except to
++    administrators, who need them for testing and for the review recordings."""
++    if user.has_role("admin"):
++        return {p[0] for p in PLATFORMS}
++    return {p.strip() for p in get_env("OPEN_PLATFORMS", "linkedin", db=db).split(",")}
++
++
++def _account(conn: SocialConnection, now: datetime) -> dict:
++    lapses = lapses_at(conn)
++    if conn.status != "active":
++        state, says = "reconnect", "Reconnect to keep posting"
++    elif lapses and lapses <= now + timedelta(days=NOTICE_DAYS):
++        state, says = "expiring", f"Connected until {lapses.strftime('%B %d')}. Reconnect now to keep posting."
++    else:
++        state, says = "connected", "Connected"
++    return {"id": conn.id, "name": conn.account_name, "state": state, "says": says}
++
++
++def cards(db: Session, user: User) -> list[dict]:
++    now, allowed = datetime.utcnow(), open_platforms(db, user)
++    rows = db.query(SocialConnection).filter(SocialConnection.user_id == user.id, SocialConnection.is_active.is_(True)).order_by(
++        SocialConnection.id).all()
++    out = []
++    for key, label, icon, env, start, does, steps in PLATFORMS:
++        accounts = [_account(c, now) for c in rows if c.platform == key]
++        video = f"/static/videos/connect-{VIDEO.get(key, key)}"
++        out.append({"key": key, "label": label, "icon": icon, "start": start, "does": does, "steps": steps, "accounts": accounts,
++                    "open": key in allowed and bool(get_env(env, "", db=db)), "lapsed": any(a["state"] == "reconnect" for a in accounts),
++                    "video": video if Path(f".{video}.mp4").exists() else None})
++    return out
+diff --git a/services/posts.py b/services/posts.py
+new file mode 100644
+index 0000000..05e9d65
+--- /dev/null
++++ b/services/posts.py
+@@ -0,0 +1,155 @@
++"""Creating, changing and describing posts. Compose, the campaign builder and AI
++assistants all come through here, so they follow the same rules."""
++import json
++from datetime import datetime
++from typing import Optional
++
++from sqlalchemy.orm import Session
++
++from database import SessionLocal
++from models import PostTarget, SocialConnection, SocialPost, User
++from services.env_config import get_env
++from services.media_library import MediaProblem, find_owned, import_from_url, public_url
++from services.publishing import engine
++
++WAITING = ("queued", "needs_approval")
++# Not retryable: the post may already be live, so sending again could double it.
++UNSURE = {"outcome_unknown", "timeout"}
++SAYS = {"queued": "Scheduled", "publishing": "Sending", "processing": "Processing", "needs_approval": "Needs your approval",
++        "published": "Published", "delivered": "Sent to your TikTok inbox", "failed": "Not published", "cancelled": "Cancelled"}
++
++
++class PostProblem(ValueError):
++    """`problems` are sentences for the customer; `code` is for programs."""
++
++    def __init__(self, problems: list[str], code: str = "post_problems"):
++        super().__init__(" ".join(problems))
++        self.problems, self.code = problems, code
++
++
++def owned_connections(db: Session, user: User, ids: list[int]) -> list[SocialConnection]:
++    ids = list(dict.fromkeys(ids))
++    if not ids:
++        raise PostProblem(["Choose at least one channel."], "invalid_connections")
++    rows = db.query(SocialConnection).filter(SocialConnection.id.in_(ids), SocialConnection.user_id == user.id,
++                                             SocialConnection.is_active.is_(True)).order_by(SocialConnection.id).all()
++    if len(rows) != len(ids):
++        raise PostProblem(["One or more connections invalid"], "invalid_connections")
++    return rows
++
++
++async def _file(db: Session, user: User, url: Optional[str], kind: str):
++    if not url:
++        return None
++    try:
++        media = find_owned(db, user.id, url) or await import_from_url(db, user, url)
++    except MediaProblem as exc:
++        raise PostProblem([str(exc)], "media")
++    if media.kind != kind:
++        raise PostProblem([f"That link is a {media.kind}, not {'an image' if kind == 'image' else 'a video'}."], "media")
++    return media
++
++
++async def create_post(db: Session, user: User, *, text: str, connection_ids: list[int], image_url: Optional[str] = None,
++                      video_url: Optional[str] = None, link_url: Optional[str] = None,
++                      scheduled_at: Optional[datetime] = None, options: Optional[dict] = None) -> SocialPost:
++    """Saves the post with one target per channel, or raises PostProblem and saves nothing.
++    `scheduled_at` is naive UTC; None means now, and the caller then runs `send_now`."""
++    conns, options = owned_connections(db, user, connection_ids), options or {}
++    image, video = await _file(db, user, image_url, "image"), await _file(db, user, video_url, "video")
++    problems = engine.validate(conns, text=text, link_url=link_url, image=image, video=video, options=options)
++    if problems:
++        raise PostProblem(problems)
++    post = SocialPost(user_id=user.id, content=text, link_url=link_url, scheduled_at=scheduled_at, status="pending",
++                      image_url=public_url(image, db) if image else None, video_url=public_url(video, db) if video else None,
++                      connection_ids=",".join(str(c.id) for c in conns))
++    db.add(post)
++    db.flush()
++    engine.create_targets(db, post, conns, options)
++    db.commit()
++    return post
++
++
++async def send_now(post_id: int) -> None:
++    """Background task: do not make the customer wait for the next scheduler tick.
++    Safe beside the scheduler, because each target is claimed first."""
++    db = SessionLocal()
++    try:
++        ids = [i for (i,) in db.query(PostTarget.id).filter(PostTarget.post_id == post_id, PostTarget.status == "queued")]
++        for target_id in ids:
++            await engine.run_target(db, target_id, "queued")
++    finally:
++        db.close()
++
++
++def reschedule(db: Session, post: SocialPost, when: datetime) -> None:
++    """Moves what has not been sent yet. The caller has checked the owner and the time."""
++    post.scheduled_at = when
++    db.query(PostTarget).filter(PostTarget.post_id == post.id, PostTarget.status.in_(WAITING)).update(
++        {"next_attempt_at": when}, synchronize_session=False)
++    db.commit()
++
++
++def cancel(db: Session, post: SocialPost) -> int:
++    """Cancels the channels that have not been sent. Returns how many."""
++    stopped = db.query(PostTarget).filter(PostTarget.post_id == post.id, PostTarget.status.in_(WAITING)).update(
++        {"status": "cancelled"}, synchronize_session=False)
++    db.commit()
++    engine.rollup(db, post)
++    return stopped
++
++
++def can_retry(target: PostTarget) -> bool:
++    return target.status == "failed" and target.error_code not in UNSURE
++
++
++def retry(db: Session, post: SocialPost, target: PostTarget) -> bool:
++    if not can_retry(target):
++        return False
++    changed = db.query(PostTarget).filter(PostTarget.id == target.id, PostTarget.status == "failed").update(
++        {"status": "queued", "attempts": 0, "next_attempt_at": datetime.utcnow(), "error_code": None, "message": None,
++         "provider_ref": None, "processing_since": None}, synchronize_session=False)
++    db.commit()
++    engine.rollup(db, post)
++    return changed == 1
++
++
++def approve(db: Session, post: SocialPost, target: PostTarget, choices: dict) -> bool:
++    """Stores the customer's own TikTok choices and lets the target go out at its time."""
++    now = datetime.utcnow()
++    changed = db.query(PostTarget).filter(PostTarget.id == target.id, PostTarget.status == "needs_approval").update(
++        {"status": "queued", "options_json": json.dumps(choices), "approved_at": now, "error_code": None, "message": None,
++         "next_attempt_at": max(post.scheduled_at or now, now)}, synchronize_session=False)
++    db.commit()
++    engine.rollup(db, post)
++    return changed == 1
++
++
++def describe(db: Session, post: SocialPost) -> dict:
++    """One post as pages and assistants show it: a line per channel."""
++    base = get_env("APP_URL", "", db=db).rstrip("/")
++    rows = db.query(PostTarget, SocialConnection).join(SocialConnection, SocialConnection.id == PostTarget.connection_id).filter(
++        PostTarget.post_id == post.id).order_by(PostTarget.id).all()
++    return {"id": post.id, "status": post.status, "text": post.content, "image_url": post.image_url, "video_url": post.video_url,
++            "scheduled_at": f"{post.scheduled_at.isoformat()}Z" if post.scheduled_at else None, "channels": [{
++                "target_id": t.id, "platform": t.platform, "account": c.account_name, "status": t.status, "label": SAYS[t.status],
++                "message": t.message if t.status not in ("published", "cancelled") else None, "url": t.url, "code": t.error_code,
++                "can_retry": can_retry(t),
++                "approve_url": f"{base}/posts/{post.id}/tiktok/{t.id}" if t.status == "needs_approval" else None,
++            } for t, c in rows]}
++
++
++def adopt_old_posts(db: Session) -> int:
++    """Gives posts scheduled before targets existed their targets. Runs at every start."""
++    rows = db.query(SocialPost).filter(SocialPost.status == "pending",
++                                       ~SocialPost.id.in_(db.query(PostTarget.post_id))).all()
++    from sqlalchemy.exc import IntegrityError
++    for post in rows:
++        ids = [int(x) for x in (post.connection_ids or "").split(",") if x.strip().isdigit()]
++        conns = db.query(SocialConnection).filter(SocialConnection.id.in_(ids), SocialConnection.user_id == post.user_id).all()
++        try:
++            engine.create_targets(db, post, conns, {})
++            db.commit()
++        except IntegrityError:      # the other worker started at the same moment
++            db.rollback()
++    return len(rows)
+diff --git a/services/scheduler.py b/services/scheduler.py
+index 3516090..5821e56 100644
+--- a/services/scheduler.py
++++ b/services/scheduler.py
+@@ -1,15 +1,14 @@
+ import asyncio
+-import json
+ import logging
+ from datetime import datetime, timedelta
+-from typing import List
+ 
+ from database import SessionLocal
+-from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
++from models import EmailBlast, SocialPost, User
+ from services.blast_billing import debit_sent
+ from services.email_utils import send_blast_email
+ from services.handoff import reap_expired_tokens
+-from services.social_publish import publish_to_connections
++from services.posts import adopt_old_posts
++from services.publishing import engine
+ 
+ logger = logging.getLogger("gootier.scheduler")
+ INTERVAL_SECONDS = 60
+@@ -18,65 +17,11 @@ INTERVAL_SECONDS = 60
+ async def _process_due_posts() -> None:
+     db = SessionLocal()
+     try:
+-        due = (
+-            db.query(SocialPost)
+-            .filter(SocialPost.status == "pending")
+-            .filter(SocialPost.scheduled_at != None)  # noqa: E711
+-            .filter(SocialPost.scheduled_at <= datetime.utcnow())
+-            .all()
+-        )
+-        for post in due:
+-            await _publish_post(db, post)
++        await engine.process_due(db)
+     finally:
+         db.close()
+ 
+ 
+-async def _publish_post(db, post: SocialPost) -> None:
+-    # If this post is waiting on AI-generated media jobs, hold publishing
+-    # until those jobs are either done or failed. (Failed media jobs just
+-    # mean the post publishes without that asset.)
+-    image_url, video_url, wait = _resolve_media_for_post(db, post)
+-    if wait:
+-        logger.info("post %s waiting on AI media jobs — will retry next tick", post.id)
+-        return
+-
+-    conn_ids = [int(x) for x in (post.connection_ids or "").split(",") if x.strip().isdigit()]
+-    connections: List[SocialConnection] = (
+-        db.query(SocialConnection)
+-        .filter(SocialConnection.id.in_(conn_ids))
+-        .filter(SocialConnection.user_id == post.user_id)
+-        .filter(SocialConnection.is_active == True)  # noqa: E712
+-        .all()
+-    )
+-    if not connections:
+-        post.status = "failed"
+-        post.publish_results = json.dumps({"error": "No active connections"})
+-        db.commit()
+-        return
+-
+-    results = await publish_to_connections(
+-        connections, post.content,
+-        link_url=post.link_url,
+-        image_url=image_url,
+-        video_url=video_url,
+-    )
+-    # Persist any media URLs that we lazily resolved so subsequent reads see them.
+-    if image_url and image_url != post.image_url:
+-        post.image_url = image_url
+-    if video_url and video_url != post.video_url:
+-        post.video_url = video_url
+-    successes = sum(1 for r in results.values() if r.get("success"))
+-    if successes == len(connections):
+-        post.status = "published"
+-    elif successes > 0:
+-        post.status = "partial"
+-    else:
+-        post.status = "failed"
+-    post.publish_results = json.dumps({str(k): v for k, v in results.items()})
+-    post.published_at = datetime.utcnow()
+-    db.commit()
+-
+-
+ def _process_due_blasts() -> None:
+     db = SessionLocal()
+     try:
+@@ -106,37 +51,6 @@ def _process_due_blasts() -> None:
+         db.close()
+ 
+ 
+-def _resolve_media_for_post(db, post: SocialPost):
+-    """Returns (image_url, video_url, wait_flag).
+-
+-    - image_url / video_url: the URL to publish (post field if set, else the
+-      result_url from the linked MediaJob if it's done).
+-    - wait_flag: True if any linked job is still queued/running — caller
+-      should skip this tick.
+-    """
+-    image_url = post.image_url
+-    video_url = post.video_url
+-    wait = False
+-
+-    for slot, job_id in (("image", post.image_job_id), ("video", post.video_job_id)):
+-        if not job_id:
+-            continue
+-        job = db.query(MediaJob).filter(MediaJob.id == job_id).first()
+-        if not job:
+-            continue
+-        if job.status in ("queued", "running"):
+-            wait = True
+-            continue
+-        if job.status == "done" and job.result_url:
+-            if slot == "image" and not image_url:
+-                image_url = job.result_url
+-            elif slot == "video" and not video_url:
+-                video_url = job.result_url
+-        # failed / cancelled jobs are treated as "no media available" — post still publishes
+-
+-    return image_url, video_url, wait
+-
+-
+ async def _refresh_recent_analytics() -> None:
+     """Walk recently-published posts and refresh per-platform insights.
+ 
+@@ -203,6 +117,11 @@ def _connection_expiry_pass() -> None:
+ 
+ async def scheduler_loop() -> None:
+     logger.info("Gootier scheduler loop starting")
++    db = SessionLocal()
++    try:
++        adopt_old_posts(db)
++    finally:
++        db.close()
+     tick = 0
+     ANALYTICS_EVERY_TICKS = 10        # 10 min when INTERVAL_SECONDS=60
+     ONBOARDING_EVERY_TICKS = 60 * 12  # 12 hours (the daily-ish cadence is fine — preconditions are idempotent)
+diff --git a/services/social_publish.py b/services/social_publish.py
+deleted file mode 100644
+index 88d3f32..0000000
+--- a/services/social_publish.py
++++ /dev/null
+@@ -1,355 +0,0 @@
+-import asyncio
+-import json
+-from typing import Dict, List, Optional
+-
+-import httpx
+-
+-from models import SocialConnection
+-
+-GRAPH_API = "https://graph.facebook.com/v19.0"
+-
+-
+-async def publish_facebook_page(conn: SocialConnection, content: str,
+-                                 link_url: Optional[str] = None,
+-                                 image_url: Optional[str] = None,
+-                                 video_url: Optional[str] = None) -> Dict:
+-    if not conn.page_id:
+-        return {"success": False, "error": "Missing page_id on connection"}
+-
+-    params = {"access_token": conn.access_token}
+-
+-    try:
+-        async with httpx.AsyncClient(timeout=120.0) as client:
+-            if video_url:
+-                # Facebook Page video upload: POST /{page-id}/videos with file_url
+-                # (Graph accepts file_url for hosted videos; chunked upload not needed
+-                # for sub-100MB clips, which covers all fal.ai-generated content.)
+-                resp = await client.post(
+-                    f"{GRAPH_API}/{conn.page_id}/videos",
+-                    params=params,
+-                    data={"file_url": video_url, "description": content},
+-                )
+-            elif image_url:
+-                resp = await client.post(
+-                    f"{GRAPH_API}/{conn.page_id}/photos",
+-                    params=params,
+-                    data={"url": image_url, "caption": content},
+-                )
+-            else:
+-                data = {"message": content}
+-                if link_url:
+-                    data["link"] = link_url
+-                resp = await client.post(
+-                    f"{GRAPH_API}/{conn.page_id}/feed",
+-                    params=params,
+-                    data=data,
+-                )
+-            resp.raise_for_status()
+-            payload = resp.json()
+-            return {
+-                "success": True,
+-                "post_id": payload.get("id") or payload.get("post_id"),
+-                "platform": "facebook",
+-            }
+-    except httpx.HTTPStatusError as e:
+-        return {"success": False, "error": e.response.text, "platform": "facebook"}
+-    except Exception as e:
+-        return {"success": False, "error": str(e), "platform": "facebook"}
+-
+-
+-async def publish_instagram(conn: SocialConnection, content: str,
+-                              image_url: Optional[str] = None,
+-                              video_url: Optional[str] = None) -> Dict:
+-    """Instagram Graph API — two-step container then publish.
+-
+-    Caption-only posts aren't supported by IG; either image_url or video_url
+-    is required.
+-    """
+-    if not conn.page_id:
+-        return {"success": False, "error": "Missing IG user id", "platform": "instagram"}
+-    if not image_url and not video_url:
+-        return {"success": False, "error": "Instagram requires an image or video", "platform": "instagram"}
+-
+-    params = {"access_token": conn.access_token}
+-    try:
+-        async with httpx.AsyncClient(timeout=120.0) as client:
+-            create_data = {"caption": content}
+-            if video_url:
+-                create_data["media_type"] = "REELS"
+-                create_data["video_url"] = video_url
+-            else:
+-                create_data["image_url"] = image_url
+-
+-            container_resp = await client.post(
+-                f"{GRAPH_API}/{conn.page_id}/media",
+-                params=params, data=create_data,
+-            )
+-            container_resp.raise_for_status()
+-            container_id = container_resp.json().get("id")
+-            if not container_id:
+-                return {"success": False, "error": "No container id", "platform": "instagram"}
+-
+-            # For video/reels, IG needs a moment to ingest. Poll the container status
+-            # up to ~60s before publishing.
+-            if video_url:
+-                for _ in range(20):
+-                    await asyncio.sleep(3.0)
+-                    status_resp = await client.get(
+-                        f"{GRAPH_API}/{container_id}",
+-                        params={**params, "fields": "status_code"},
+-                    )
+-                    if status_resp.status_code >= 400:
+-                        break
+-                    if status_resp.json().get("status_code") == "FINISHED":
+-                        break
+-
+-            publish_resp = await client.post(
+-                f"{GRAPH_API}/{conn.page_id}/media_publish",
+-                params=params, data={"creation_id": container_id},
+-            )
+-            publish_resp.raise_for_status()
+-            return {
+-                "success": True,
+-                "post_id": publish_resp.json().get("id"),
+-                "platform": "instagram",
+-            }
+-    except httpx.HTTPStatusError as e:
+-        return {"success": False, "error": e.response.text, "platform": "instagram"}
+-    except Exception as e:
+-        return {"success": False, "error": str(e), "platform": "instagram"}
+-
+-
+-async def publish_linkedin(conn: SocialConnection, content: str,
+-                             link_url: Optional[str] = None,
+-                             image_url: Optional[str] = None) -> Dict:
+-    """Post to LinkedIn as the authenticated user via UGC Posts API.
+-
+-    For images, we register an upload, PUT the bytes from `image_url`, then
+-    reference the resulting media URN in the post. Text+link works without
+-    any media upload — that's the common path.
+-    """
+-    if not conn.page_id:
+-        return {"success": False, "error": "Missing LinkedIn user URN", "platform": "linkedin"}
+-    person_urn = f"urn:li:person:{conn.page_id}"
+-    headers = {
+-        "Authorization": f"Bearer {conn.access_token}",
+-        "Content-Type": "application/json",
+-        "X-Restli-Protocol-Version": "2.0.0",
+-    }
+-
+-    text_parts = [content]
+-    if link_url:
+-        text_parts.append(link_url)
+-    post_text = "\n\n".join(text_parts).strip()
+-
+-    body = {
+-        "author": person_urn,
+-        "lifecycleState": "PUBLISHED",
+-        "specificContent": {
+-            "com.linkedin.ugc.ShareContent": {
+-                "shareCommentary": {"text": post_text},
+-                "shareMediaCategory": "NONE",
+-            }
+-        },
+-        "visibility": {"com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"},
+-    }
+-    if link_url and not image_url:
+-        body["specificContent"]["com.linkedin.ugc.ShareContent"]["shareMediaCategory"] = "ARTICLE"
+-        body["specificContent"]["com.linkedin.ugc.ShareContent"]["media"] = [{
+-            "status": "READY",
+-            "originalUrl": link_url,
+-        }]
+-
+-    try:
+-        async with httpx.AsyncClient(timeout=30.0) as client:
+-            resp = await client.post(
+-                "https://api.linkedin.com/v2/ugcPosts",
+-                headers=headers,
+-                content=json.dumps(body),
+-            )
+-            resp.raise_for_status()
+-            return {
+-                "success": True,
+-                "post_id": resp.headers.get("x-restli-id") or "linkedin-post",
+-                "platform": "linkedin",
+-            }
+-    except httpx.HTTPStatusError as e:
+-        return {"success": False, "error": e.response.text, "platform": "linkedin"}
+-    except Exception as e:
+-        return {"success": False, "error": str(e), "platform": "linkedin"}
+-
+-
+-async def _maybe_refresh_youtube_token(conn: SocialConnection) -> str:
+-    """If the stored YouTube access token is near expiry, refresh + persist.
+-    Returns the bearer token to use right now."""
+-    from datetime import datetime, timedelta
+-    if not conn.refresh_token:
+-        return conn.access_token
+-    if conn.expires_at and conn.expires_at > datetime.utcnow() + timedelta(minutes=1):
+-        return conn.access_token
+-
+-    from routes.oauth_routes import refresh_youtube_access_token
+-    from database import SessionLocal
+-    data = refresh_youtube_access_token(conn.refresh_token)
+-    new_token = data.get("access_token")
+-    if not new_token:
+-        return conn.access_token
+-
+-    expires_at = datetime.utcnow() + timedelta(seconds=int(data.get("expires_in", 3600)) - 60)
+-    db = SessionLocal()
+-    try:
+-        fresh = db.query(SocialConnection).filter(SocialConnection.id == conn.id).first()
+-        if fresh:
+-            fresh.access_token = new_token
+-            fresh.expires_at = expires_at
+-            db.commit()
+-    finally:
+-        db.close()
+-    conn.access_token = new_token
+-    conn.expires_at = expires_at
+-    return new_token
+-
+-
+-async def publish_youtube(conn: SocialConnection, content: str,
+-                            video_url: Optional[str] = None) -> Dict:
+-    """Upload a video to the connected YouTube channel.
+-
+-    YouTube is video-only — text/image posts get skipped with a clear error.
+-    Multipart `videos.insert` is used since fal-CDN videos are usually well
+-    under 5GB; resumable upload would be needed only for huge files.
+-    """
+-    if not video_url:
+-        return {"success": False, "error": "YouTube requires a video_url",
+-                "platform": "youtube"}
+-
+-    try:
+-        access_token = await _maybe_refresh_youtube_token(conn)
+-
+-        async with httpx.AsyncClient(timeout=300.0, follow_redirects=True) as client:
+-            video_resp = await client.get(video_url)
+-            video_resp.raise_for_status()
+-            video_bytes = video_resp.content
+-
+-            title = (content or "Gootier upload").strip()[:100] or "Gootier upload"
+-            desc  = (content or "")[:5000]
+-            metadata = {
+-                "snippet": {
+-                    "title": title,
+-                    "description": desc,
+-                    "categoryId": "22",  # People & Blogs — safe default
+-                },
+-                "status": {
+-                    "privacyStatus": "public",
+-                    "selfDeclaredMadeForKids": False,
+-                    "embeddable": True,
+-                },
+-            }
+-            boundary = "gootier_youtube_boundary"
+-            body = (
+-                f"--{boundary}\r\n"
+-                f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+-                f"{json.dumps(metadata)}\r\n"
+-                f"--{boundary}\r\n"
+-                f"Content-Type: video/mp4\r\n\r\n"
+-            ).encode("utf-8") + video_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+-
+-            up_resp = await client.post(
+-                "https://www.googleapis.com/upload/youtube/v3/videos",
+-                params={"uploadType": "multipart", "part": "snippet,status"},
+-                headers={
+-                    "Authorization": f"Bearer {access_token}",
+-                    "Content-Type": f"multipart/related; boundary={boundary}",
+-                },
+-                content=body,
+-            )
+-            if up_resp.status_code >= 400:
+-                return {"success": False, "error": up_resp.text[:1000],
+-                        "platform": "youtube"}
+-            data = up_resp.json()
+-            video_id = data.get("id")
+-            return {
+-                "success": True,
+-                "post_id": video_id,
+-                "url": f"https://youtu.be/{video_id}" if video_id else None,
+-                "platform": "youtube",
+-            }
+-    except httpx.HTTPStatusError as e:
+-        return {"success": False, "error": e.response.text[:1000],
+-                "platform": "youtube"}
+-    except Exception as e:
+-        return {"success": False, "error": str(e), "platform": "youtube"}
+-
+-
+-async def publish_tiktok(conn: SocialConnection, content: str,
+-                           video_url: Optional[str] = None) -> Dict:
+-    """TikTok Content Posting API — direct video upload from URL (PULL_FROM_URL).
+-
+-    Requires the destination URL to be on a domain verified in the TikTok app.
+-    Posts land in the user's inbox for them to publish from the app — that's
+-    by design in TikTok's content-posting flow, not a Gootier limitation.
+-    """
+-    if not video_url:
+-        return {"success": False, "error": "TikTok requires a video_url", "platform": "tiktok"}
+-    headers = {
+-        "Authorization": f"Bearer {conn.access_token}",
+-        "Content-Type": "application/json; charset=UTF-8",
+-    }
+-    body = {
+-        "post_info": {
+-            "title": (content or "")[:150],
+-            "privacy_level": "SELF_ONLY",   # required for unaudited apps
+-            "disable_duet": False,
+-            "disable_comment": False,
+-            "disable_stitch": False,
+-        },
+-        "source_info": {
+-            "source": "PULL_FROM_URL",
+-            "video_url": video_url,
+-        },
+-    }
+-    try:
+-        async with httpx.AsyncClient(timeout=60.0) as client:
+-            resp = await client.post(
+-                "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/",
+-                headers=headers,
+-                content=json.dumps(body),
+-            )
+-            resp.raise_for_status()
+-            data = (resp.json().get("data") or {})
+-            return {
+-                "success": True,
+-                "post_id": data.get("publish_id", "tiktok-inbox"),
+-                "platform": "tiktok",
+-                "note": "Sent to TikTok inbox — open the TikTok app to publish.",
+-            }
+-    except httpx.HTTPStatusError as e:
+-        return {"success": False, "error": e.response.text, "platform": "tiktok"}
+-    except Exception as e:
+-        return {"success": False, "error": str(e), "platform": "tiktok"}
+-
+-
+-async def publish_to_connections(connections: List[SocialConnection], content: str,
+-                                  link_url: Optional[str] = None,
+-                                  image_url: Optional[str] = None,
+-                                  video_url: Optional[str] = None) -> Dict[int, Dict]:
+-    results: Dict[int, Dict] = {}
+-    for conn in connections:
+-        if conn.platform == "facebook":
+-            results[conn.id] = await publish_facebook_page(
+-                conn, content, link_url=link_url, image_url=image_url, video_url=video_url,
+-            )
+-        elif conn.platform == "instagram":
+-            results[conn.id] = await publish_instagram(
+-                conn, content, image_url=image_url, video_url=video_url,
+-            )
+-        elif conn.platform == "linkedin":
+-            results[conn.id] = await publish_linkedin(
+-                conn, content, link_url=link_url, image_url=image_url,
+-            )
+-        elif conn.platform == "youtube":
+-            results[conn.id] = await publish_youtube(conn, content, video_url=video_url)
+-        elif conn.platform == "tiktok":
+-            results[conn.id] = await publish_tiktok(conn, content, video_url=video_url)
+-        else:
+-            results[conn.id] = {"success": False, "error": f"Platform '{conn.platform}' not yet supported"}
+-    return results
+diff --git a/static/css/design-system.css b/static/css/design-system.css
+index 94ee40b..04bf49a 100644
+--- a/static/css/design-system.css
++++ b/static/css/design-system.css
+@@ -1172,3 +1172,30 @@ body[data-theme="light"] .tok-badge[data-state="zero"] { color: #a11d14; }
+   .home-steps { grid-template-columns: 1fr; }
+   .home-platforms > div { grid-template-columns: 1fr; gap: .15rem; }
+ }
++
++/* Posts, Connections and the TikTok approval screen. */
++.post-tabs { position: sticky; top: 0; z-index: 20; display: flex; gap: .25rem; overflow-x: auto; background: var(--g-bg-1); border-bottom: 1px solid var(--g-border-soft); margin-bottom: 1.25rem; }
++.post-tabs a { padding: .8rem 1rem; white-space: nowrap; color: var(--g-text-2); text-decoration: none; border-bottom: 2px solid transparent; }
++.post-tabs a[aria-current] { color: var(--g-primary); border-color: var(--g-primary); font-weight: 600; }
++.post-list, .connect-list { display: grid; gap: 1rem; font-size: 1rem; line-height: 1.55; }
++.post-when { color: var(--g-text-3); margin-bottom: .5rem; }
++.post-body { display: flex; gap: 1rem; }
++.post-body p { white-space: pre-wrap; overflow-wrap: anywhere; }
++.post-body img, .post-body video { width: 88px; height: 88px; object-fit: cover; border-radius: 8px; flex-shrink: 0; }
++.post-channels { list-style: none; padding: 0; margin: .5rem 0 1rem; }
++.post-channels li { display: grid; grid-template-columns: 1.5rem 1fr auto; gap: .75rem; padding: .75rem 0; border-top: 1px solid var(--g-border-soft); }
++.post-channels p { margin: .25rem 0 .5rem; }
++.post-actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: start; justify-content: end; }
++.connect-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); align-items: start; }
++.connect-card.is-wanted { outline: 2px solid var(--g-primary); }
++.connect-account { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .75rem 0; border-top: 1px solid var(--g-border-soft); }
++.connect-card details { margin-top: 1rem; }
++.connect-card summary { padding: .5rem 0; cursor: pointer; }
++.connect-card video { width: 100%; border-radius: 8px; }
++.tt-approve { display: grid; grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); gap: 1.5rem; font-size: 1rem; }
++.tt-preview video, .tt-preview img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 12px; background: #000; }
++.tt-approve legend { font-size: 1rem; font-weight: 600; }
++.tt-check { display: flex; gap: .6rem; padding: .45rem 0; }
++.tt-check.is-off { opacity: .5; }
++@media (max-width: 1024px) { .tt-approve { grid-template-columns: 1fr; } }
++@media (max-width: 720px) { .post-channels li { grid-template-columns: 1.5rem 1fr; } .post-actions { grid-column: 2; justify-content: start; } }
+diff --git a/static/sw.js b/static/sw.js
+index b3e839f..a9fd644 100644
+--- a/static/sw.js
++++ b/static/sw.js
+@@ -10,7 +10,7 @@
+  * Bump CACHE_VERSION on every deploy so old assets get purged.
+  */
+ 
+-const CACHE_VERSION = "gootier-v3";
++const CACHE_VERSION = "gootier-v4";
+ const STATIC_CACHE  = `${CACHE_VERSION}-static`;
+ const PAGES_CACHE   = `${CACHE_VERSION}-pages`;
+ 
+diff --git a/templates/base.html b/templates/base.html
+index 13a9288..95658d2 100644
+--- a/templates/base.html
++++ b/templates/base.html
+@@ -51,7 +51,7 @@
+ 
+       <div class="nav-section-label">Schedule</div>
+       <a href="/calendar"    class="{% if request.url.path == '/calendar' %}active{% endif %}"><i class="fas fa-calendar-days"></i> Calendar</a>
+-      <a href="/scheduled"   class="{% if request.url.path == '/scheduled' %}active{% endif %}"><i class="fas fa-clock"></i> Queue</a>
++      <a href="/scheduled"   class="{% if request.url.path == '/scheduled' %}active{% endif %}"><i class="fas fa-clock"></i> Posts</a>
+ 
+       <div class="nav-section-label">Account</div>
+       <a href="/profile"     class="{% if request.url.path == '/profile' %}active{% endif %}"><i class="fas fa-user"></i> Profile</a>
+@@ -153,7 +153,7 @@
+   <div class="g-more-group-label">Schedule</div>
+   <div class="g-more-grid">
+     <a href="/scheduled" class="g-more-tile {{ 'active' if p == '/scheduled' }}">
+-      <i class="fas fa-clock" aria-hidden="true"></i><span>Queue</span>
++      <i class="fas fa-clock" aria-hidden="true"></i><span>Posts</span>
+     </a>
+   </div>
+ 
+diff --git a/templates/compose.html b/templates/compose.html
+index 6273aa2..fbe897f 100644
+--- a/templates/compose.html
++++ b/templates/compose.html
+@@ -33,10 +33,10 @@
+             <div class="d-flex flex-wrap gap-2">
+               {% for c in connections %}
+               <label class="form-check m-0">
+-                <input class="form-check-input" type="checkbox" name="conn" value="{{ c.id }}" id="conn-{{ c.id }}">
++                <input class="form-check-input" type="checkbox" name="conn" value="{{ c.id }}" data-platform="{{ c.platform }}" {% if c.status != "active" %}disabled{% endif %} id="conn-{{ c.id }}">
+                 <span class="form-check-label small">
+                   {% if c.platform == 'facebook' %}<i class="fab fa-facebook me-1" style="color:#1877f2;"></i>{% endif %}
+-                  {{ c.account_name }}
++                  {{ c.account_name }} ({{ {"facebook": "Facebook", "instagram": "Instagram", "linkedin": "LinkedIn", "youtube": "YouTube", "tiktok": "TikTok"}[c.platform] }}){% if c.status != "active" %}, <a href="/connections?connect={{ c.platform }}">reconnect</a>{% endif %}
+                 </span>
+               </label>
+               {% endfor %}
+@@ -50,6 +50,12 @@
+             <div class="form-text"><span id="char-count">0</span> characters</div>
+           </div>
+ 
++          <div class="mb-3">
++            <label class="form-label" for="media-file">Picture or video</label>
++            <input class="form-control" id="media-file" type="file" accept="image/*,video/mp4,video/quicktime">
++            <div class="form-text" id="media-status" role="status">MP4 or MOV up to 300 MB, or a picture up to 20 MB.</div>
++          </div>
++          <details class="mb-3"><summary>Use a link, or make one with AI</summary>
+           <div class="row g-3 mb-3">
+             <div class="col-md-6">
+               <label class="form-label d-flex align-items-center">
+@@ -72,6 +78,18 @@
+               <input class="form-control" name="video_url" type="url" placeholder="https://…">
+             </div>
+           </div>
++          </details>
++
++          <fieldset class="mb-3" data-options-for="youtube" hidden>
++            <legend>YouTube</legend>
++            <label class="form-label" for="yt-title">Title</label>
++            <input class="form-control mb-2" id="yt-title" maxlength="100">
++            <label class="form-label" for="yt-privacy">Who can see it</label>
++            <select class="form-select mb-2" id="yt-privacy"><option value="">Choose one</option><option value="public">Everyone</option><option value="unlisted">Anyone with the link</option><option value="private">Only you</option></select>
++            <label class="form-label" for="yt-kids">Is it made for kids?</label>
++            <select class="form-select" id="yt-kids"><option value="">Choose one</option><option value="no">No</option><option value="yes">Yes</option></select>
++          </fieldset>
++
+           <div class="mb-3">
+             <label class="form-label">Link URL (optional)</label>
+             <input class="form-control" name="link_url" type="url" placeholder="https://…">
+@@ -342,6 +360,26 @@ form?.link_url.addEventListener('input', e => {
+   else previewLink.classList.add('d-none');
+ });
+ 
++const chosen = p => !!form.querySelector(`input[name="conn"][data-platform="${p}"]:checked`);
++form?.addEventListener('change', () => {
++  form.querySelectorAll('[data-options-for]').forEach(f => { f.hidden = !chosen(f.dataset.optionsFor); });
++});
++document.getElementById('media-file')?.addEventListener('change', async (e) => {
++  const file = e.target.files[0], says = document.getElementById('media-status'), go = form.querySelector('button[type=submit]');
++  if (!file) return;
++  says.textContent = 'Uploading and checking…'; go.disabled = true;
++  const body = new FormData(); body.append('file', file);
++  try {
++    const r = await fetch('/api/media/files', { method: 'POST', body });
++    const got = await r.json().catch(() => ({}));
++    if (!r.ok) { says.textContent = got.detail || 'That upload did not work. Please try again.'; e.target.value = ''; return; }
++    form.image_url.value = got.kind === 'image' ? got.url : '';
++    form.video_url.value = got.kind === 'video' ? got.url : '';
++    form.image_url.dispatchEvent(new Event('input'));
++    says.textContent = got.kind === 'image' ? 'Picture ready.' : 'Video ready.';
++  } catch { says.textContent = 'The connection dropped. Please try again.'; } finally { go.disabled = false; }
++});
++
+ form?.addEventListener('submit', async (e) => {
+   e.preventDefault();
+   const conn_ids = [...form.querySelectorAll('input[name="conn"]:checked')].map(i => parseInt(i.value, 10));
+@@ -354,6 +392,11 @@ form?.addEventListener('submit', async (e) => {
+     video_url: form.video_url ? (form.video_url.value || null) : null,
+     link_url: form.link_url.value || null,
+     scheduled_at: sched ? new Date(sched).toISOString() : null,
++    options: chosen('youtube') ? { youtube: {
++      title: document.getElementById('yt-title').value,
++      privacy: document.getElementById('yt-privacy').value,
++      made_for_kids: { yes: true, no: false }[document.getElementById('yt-kids').value] ?? null,
++    } } : {},
+   };
+   const btn = form.querySelector('button[type=submit]');
+   const restore = TJ.btnLoading(btn, 'Submitting…');
+diff --git a/templates/connections.html b/templates/connections.html
+index 8013109..4505774 100644
+--- a/templates/connections.html
++++ b/templates/connections.html
+@@ -1,121 +1,43 @@
+ {% extends "base.html" %}
+ {% block title %}Connections &middot; Gootier{% endblock %}
+-
+ {% block page_header %}
+-<div class="page-header-row">
+-  <div>
+-    <div class="eyebrow">Channels</div>
+-    <h1>Connected accounts</h1>
+-    <p class="lede">Sign in to your social channels to grant Gootier permission to post on your behalf.</p>
+-  </div>
+-</div>
++<div class="page-header-row"><div>
++  <h1>Connected accounts</h1>
++  <p class="lede">Sign in on each platform's own page and choose what Gootier may post to. We never see your password.</p>
++</div></div>
+ {% endblock %}
+-
+ {% block content %}
+-{% set platform_meta = {
+-  'facebook':  {'icon': 'fab fa-facebook',  'color': '#1877f2', 'label': 'Facebook Page'},
+-  'instagram': {'icon': 'fab fa-instagram', 'color': '#E1306C', 'label': 'Instagram'},
+-  'linkedin':  {'icon': 'fab fa-linkedin',  'color': '#0A66C2', 'label': 'LinkedIn'},
+-  'tiktok':    {'icon': 'fab fa-tiktok',    'color': '#000000', 'label': 'TikTok'},
+-  'youtube':   {'icon': 'fab fa-youtube',   'color': '#FF0000', 'label': 'YouTube'},
+-} %}
+-
+-<div class="row g-3 mb-4">
+-  {% for p in [
+-    ('facebook',  'meta_configured',     '/oauth/facebook/start', None),
+-    ('instagram', 'meta_configured',     '/oauth/facebook/start', 'Connects together with Facebook (one Meta app).'),
+-    ('linkedin',  'linkedin_configured', '/oauth/linkedin/start', None),
+-    ('tiktok',    'tiktok_configured',   '/oauth/tiktok/start',   'TikTok posts land in the in-app inbox for the user to publish from the TikTok app.'),
+-    ('youtube',   'youtube_configured',  '/oauth/youtube/start',  'Video-only — posts without a video attached skip this channel.'),
+-  ] %}
+-    {% set platform = p[0] %}
+-    {% set configured = platform_status.get(p[1]) %}
+-    {% set start_url = p[2] %}
+-    {% set note = p[3] %}
+-    {% set meta = platform_meta[platform] %}
+-  <div class="col-lg-4 col-md-6">
+-    <div class="card-x h-100">
+-      <div class="card-x-body">
+-        <div class="d-flex align-items-center gap-3 mb-2">
+-          <i class="{{ meta.icon }} fa-2x" style="color: {{ meta.color }};"></i>
+-          <div class="flex-grow-1">
+-            <div class="fw-semibold">{{ meta.label }}</div>
+-            <div class="small-meta">
+-              {% if configured %}Ready to connect{% else %}Not configured by admin{% endif %}
+-            </div>
+-          </div>
+-        </div>
+-        {% if note %}<div class="small text-muted mb-3">{{ note }}</div>{% endif %}
+-        <a href="{{ start_url if configured else '#' }}"
+-           class="btn {{ 'tj-grad-btn' if configured else 'btn-soft' }} w-100"
+-           {% if not configured %}aria-disabled="true" tabindex="-1" style="pointer-events:none; opacity:.5;"{% endif %}>
+-          <i class="fas fa-arrow-right-to-bracket me-2"></i>
+-          {% if configured %}Sign in with {{ meta.label }}{% else %}Set credentials in /admin/env{% endif %}
+-        </a>
+-      </div>
++<div class="connect-list">
++{% for p in platforms %}
++  <section class="card-x connect-card{% if p.key == wanted %} is-wanted{% endif %}" id="{{ p.key }}"><div class="card-x-body">
++    <h2 class="h5"><i class="{{ p.icon }}" aria-hidden="true"></i> {{ p.label }}</h2>
++    <p>{{ p.does }}</p>
++    {% for c in p.accounts %}
++    <div class="connect-account" data-state="{{ c.state }}">
++      <div><strong>{{ c.name }}</strong><br><span>{{ c.says }}</span></div>
++      <button class="btn btn-soft btn-sm" type="button" data-disconnect="{{ c.id }}">Disconnect</button>
+     </div>
+-  </div>
+-  {% endfor %}
+-</div>
+-
+-{% if connections %}
+-<h5 class="mb-3 mt-4">Your connected accounts</h5>
+-<div class="card-x">
+-  <table class="table-x">
+-    <thead>
+-      <tr>
+-        <th>Platform</th>
+-        <th>Account</th>
+-        <th>ID</th>
+-        <th>Connected</th>
+-        <th></th>
+-      </tr>
+-    </thead>
+-    <tbody>
+-      {% for c in connections %}
+-        {% set meta = platform_meta.get(c.platform, {'icon': 'fas fa-link', 'color': '#666', 'label': c.platform}) %}
+-      <tr>
+-        <td>
+-          <span class="hl hl-info">
+-            <i class="{{ meta.icon }} me-1" style="color: {{ meta.color }};"></i>{{ meta.label }}
+-          </span>
+-        </td>
+-        <td>{{ c.account_name }}</td>
+-        <td class="small-meta font-monospace">{{ c.page_id or '—' }}</td>
+-        <td class="small-meta">{{ c.created_at.strftime('%Y-%m-%d') }}</td>
+-        <td class="text-end">
+-          <button class="btn btn-soft btn-sm" data-disconnect="{{ c.id }}">
+-            <i class="fas fa-plug-circle-xmark me-1"></i> Disconnect
+-          </button>
+-        </td>
+-      </tr>
+-      {% endfor %}
+-    </tbody>
+-  </table>
+-</div>
+-{% else %}
+-<div class="empty-state">
+-  <div class="empty-icon"><i class="fas fa-link"></i></div>
+-  <h5>No connections yet</h5>
+-  <p>Pick a platform above and sign in &mdash; we&apos;ll handle the OAuth handshake. Your password never touches our server.</p>
++    {% endfor %}
++    {% if p.open %}<a class="btn {{ 'btn-soft' if p.accounts and not p.lapsed else 'tj-grad-btn' }}" href="{{ p.start }}">{% if p.lapsed %}Reconnect{% elif p.accounts %}Add or refresh an account{% else %}Connect {{ p.label }}{% endif %}</a>
++    {% else %}<p class="connect-soon"><strong>Coming soon.</strong> We are waiting for {{ p.label }} to approve Gootier.</p>{% endif %}
++    <details {% if p.key == wanted %}open{% endif %}><summary>How to connect {{ p.label }}</summary>
++      <ol>{% for step in p.steps %}<li>{{ step }}</li>{% endfor %}</ol>
++      {% if p.video %}<video controls preload="none" playsinline poster="{{ p.video }}.jpg"><source src="{{ p.video }}.mp4" type="video/mp4"><track kind="captions" srclang="en" label="English" src="{{ p.video }}.vtt" default></video>{% endif %}
++    </details>
++  </div></section>
++{% endfor %}
+ </div>
+-{% endif %}
+ {% endblock %}
+-
+ {% block scripts %}
+ <script>
+-document.querySelectorAll('[data-disconnect]').forEach(btn => {
+-  btn.addEventListener('click', async () => {
+-    const ok = await TJ.confirm('Disconnect this account? Future scheduled posts on this page will fail.', {
+-      title: 'Disconnect account', okLabel: 'Disconnect', danger: true,
+-    });
+-    if (!ok) return;
+-    const id = btn.dataset.disconnect;
+-    const restore = TJ.btnLoading(btn, 'Disconnecting…');
+-    const data = await TJ.api.del(`/api/social/connections/${id}`, { successMsg: 'Disconnected' });
+-    restore();
+-    if (data) location.reload();
+-  });
+-});
++document.querySelector('.is-wanted')?.scrollIntoView({ block: 'center' });
++document.querySelectorAll('[data-disconnect]').forEach(btn => btn.addEventListener('click', async () => {
++  const ok = await TJ.confirm('Gootier will forget this account. Posts already scheduled for it will not go out.', { title: 'Disconnect account', okLabel: 'Disconnect', danger: true });
++  if (!ok) return;
++  const restore = TJ.btnLoading(btn, 'Disconnecting…');
++  const data = await TJ.api.del(`/api/social/connections/${btn.dataset.disconnect}`, { successMsg: 'Disconnected' });
++  restore();
++  if (data) location.reload();
++}));
+ </script>
+ {% endblock %}
+diff --git a/templates/dashboard.html b/templates/dashboard.html
+index 1b95169..ec444f6 100644
+--- a/templates/dashboard.html
++++ b/templates/dashboard.html
+@@ -175,7 +175,7 @@
+         <div class="d-flex gap-2 flex-wrap">
+           <a href="/compose" class="btn btn-soft btn-sm"><i class="fas fa-pen me-2"></i>New post</a>
+           <a href="/ai-builder" class="btn btn-soft btn-sm"><i class="fas fa-wand-magic-sparkles me-2"></i>AI campaign</a>
+-          <a href="/scheduled" class="btn btn-soft btn-sm"><i class="fas fa-clock me-2"></i>Queue</a>
++          <a href="/scheduled" class="btn btn-soft btn-sm"><i class="fas fa-clock me-2"></i>Posts</a>
+         </div>
+       </div>
+     </div>
+diff --git a/templates/scheduled.html b/templates/scheduled.html
+index 6a891ea..c34c2db 100644
+--- a/templates/scheduled.html
++++ b/templates/scheduled.html
+@@ -1,116 +1,84 @@
+ {% extends "base.html" %}
+-{% block title %}Scheduled &middot; Gootier{% endblock %}
++{% block title %}Posts &middot; Gootier{% endblock %}
++{% set icons = {"facebook": "fab fa-facebook", "instagram": "fab fa-instagram", "linkedin": "fab fa-linkedin", "youtube": "fab fa-youtube", "tiktok": "fab fa-tiktok"} %}
++{% set empty = {
++  "upcoming": ("Nothing is scheduled", "Write a post and pick a time, or let the campaign builder draft a few."),
++  "needs-you": ("Nothing needs you", "TikTok approvals and accounts to reconnect show up here."),
++  "published": ("Nothing published yet", "Once a post goes out, its link appears here."),
++  "failed": ("Nothing has failed", "If a post does not go out, the reason appears here."),
++} %}
+ 
+ {% block page_header %}
+ <div class="page-header-row">
+-  <div>
+-    <div class="eyebrow">Schedule</div>
+-    <h1>Queue</h1>
+-    <p class="lede">Posts and email blasts waiting to fire. Cancel anything before its time comes.</p>
+-  </div>
+-  <div class="actions">
+-    <a href="/compose" class="btn btn-soft"><i class="fas fa-pen me-2"></i>New post</a>
+-    <a href="/ai-builder" class="btn tj-grad-btn"><i class="fas fa-wand-magic-sparkles me-2"></i>AI campaign</a>
+-  </div>
++  <div><h1>Posts</h1><p class="lede">What is going out, what went out, and what needs you.</p></div>
++  <div class="actions"><a href="/compose" class="btn tj-grad-btn">New post</a></div>
+ </div>
+ {% endblock %}
+ 
+ {% block content %}
+-<div class="row g-4">
+-  <div class="col-lg-7">
+-    <div class="card-x">
+-      <div class="card-x-header">
+-        <h6><i class="fas fa-share-nodes me-2 text-muted"></i>Social posts <span class="hl hl-muted ms-2">{{ posts|length }}</span></h6>
+-      </div>
+-      <div class="card-x-body p-0">
+-        {% if posts %}
+-          {% for p in posts %}
+-          <div class="d-flex align-items-start gap-3 px-4 py-3" style="border-bottom:1px solid var(--g-border-soft);">
+-            <div class="stat-icon stat-icon-purple" style="width:36px;height:36px;font-size:.85rem;flex-shrink:0;">
+-              <i class="fas fa-share-nodes"></i>
+-            </div>
+-            <div class="flex-grow-1 min-width-0">
+-              <div class="d-flex align-items-center">
+-                <span class="small-meta font-monospace">{{ p.scheduled_at.strftime('%a %b %d &middot; %H:%M UTC') if p.scheduled_at else 'immediate' }}</span>
+-                {% if p.ai_generated %}<span class="hl hl-purple ms-2"><i class="fas fa-wand-magic-sparkles me-1"></i>AI</span>{% endif %}
+-              </div>
+-              <div class="mt-1" style="white-space:pre-wrap;">{{ p.content[:200] }}{% if p.content|length > 200 %}…{% endif %}</div>
+-            </div>
+-            <button class="btn btn-soft btn-sm" data-cancel-post="{{ p.id }}">
+-              <i class="fas fa-xmark me-1"></i> Cancel
+-            </button>
+-          </div>
+-          {% endfor %}
+-        {% else %}
+-        <div class="empty-state" style="border:none; padding:2rem 1rem;">
+-          <div class="empty-icon"><i class="fas fa-share-nodes"></i></div>
+-          <h5>No scheduled posts</h5>
+-          <p>Compose or generate something to fill your queue.</p>
+-        </div>
+-        {% endif %}
+-      </div>
+-    </div>
+-  </div>
++<nav class="post-tabs" aria-label="Posts by state">
++  {% for t in tabs %}<a href="/scheduled?tab={{ t.key }}" {% if t.key == tab %}aria-current="page"{% endif %}>{{ t.label }} <span>{{ t.count }}</span></a>{% endfor %}
++</nav>
+ 
+-  <div class="col-lg-5">
+-    <div class="card-x">
+-      <div class="card-x-header">
+-        <h6><i class="fas fa-envelope me-2 text-muted"></i>Email blasts <span class="hl hl-muted ms-2">{{ blasts|length }}</span></h6>
+-      </div>
+-      <div class="card-x-body p-0">
+-        {% if blasts %}
+-          {% for b in blasts %}
+-          <div class="d-flex align-items-start gap-3 px-4 py-3" style="border-bottom:1px solid var(--g-border-soft);">
+-            <div class="stat-icon stat-icon-warning" style="width:36px;height:36px;font-size:.85rem;flex-shrink:0;">
+-              <i class="fas fa-envelope"></i>
+-            </div>
+-            <div class="flex-grow-1 min-width-0">
+-              <div class="small-meta font-monospace">{{ b.scheduled_at.strftime('%a %b %d &middot; %H:%M UTC') if b.scheduled_at else 'immediate' }}</div>
+-              <div class="fw-semibold mt-1">{{ b.subject }}</div>
+-              <div class="small-meta mt-1">{{ b.recipient_count }} recipient{{ '' if b.recipient_count == 1 else 's' }}</div>
+-            </div>
+-            <button class="btn btn-soft btn-sm" data-cancel-blast="{{ b.id }}">
+-              <i class="fas fa-xmark me-1"></i> Cancel
+-            </button>
+-          </div>
+-          {% endfor %}
+-        {% else %}
+-        <div class="empty-state" style="border:none; padding:2rem 1rem;">
+-          <div class="empty-icon"><i class="fas fa-envelope"></i></div>
+-          <h5>No scheduled blasts</h5>
+-          <p class="mb-0 small">Create one in the AI builder.</p>
+-        </div>
+-        {% endif %}
+-      </div>
++{% if not posts and not blasts %}
++<div class="empty-state"><h2 class="h5">{{ empty[tab][0] }}</h2><p>{{ empty[tab][1] }}</p><a class="btn btn-soft" href="/compose">New post</a></div>
++{% endif %}
++
++<div class="post-list">
++{% for p in posts %}
++  <article class="card-x post-row"><div class="card-x-body">
++    <p class="post-when">{% if p.scheduled_at %}<time datetime="{{ p.scheduled_at }}" data-local>{{ p.scheduled_at }}</time>{% else %}Posted straight away{% endif %}</p>
++    <div class="post-body">
++      {% if p.image_url %}<img src="{{ p.image_url }}" alt="" loading="lazy">{% elif p.video_url %}<video src="{{ p.video_url }}" preload="metadata" muted playsinline></video>{% endif %}
++      <p>{{ p.text[:240] }}{% if p.text|length > 240 %}&hellip;{% endif %}</p>
+     </div>
+-  </div>
++    <ul class="post-channels">
++      {% for c in p.channels %}
++      <li data-state="{{ c.status }}">
++        <i class="{{ icons[c.platform] }}" aria-hidden="true"></i>
++        <div><strong>{{ c.account }}</strong> <span class="post-state">{{ c.label }}</span>
++          {% if c.message %}<p>{{ c.message }}</p>{% endif %}
++          {% if c.status == "delivered" %}<button class="btn btn-soft btn-sm" type="button" data-copy="{{ p.text }}">Copy the caption</button>{% endif %}
++        </div>
++        <div class="post-actions">
++          {% if c.url %}<a class="btn btn-soft btn-sm" href="{{ c.url }}" target="_blank" rel="noopener">See the post</a>{% endif %}
++          {% if c.approve_url %}<a class="btn tj-grad-btn btn-sm" href="/posts/{{ p.id }}/tiktok/{{ c.target_id }}">Approve</a>{% endif %}
++          {% if c.code == "reconnect" %}<a class="btn tj-grad-btn btn-sm" href="/connections?connect={{ c.platform }}">Reconnect</a>{% endif %}
++          {% if c.can_retry %}<button class="btn btn-soft btn-sm" type="button" data-retry="{{ p.id }}/targets/{{ c.target_id }}">Try again</button>{% endif %}
++        </div>
++      </li>
++      {% endfor %}
++    </ul>
++    {% if p.channels|selectattr("status", "in", ["queued", "needs_approval"])|list %}<button class="btn btn-soft btn-sm" type="button" data-cancel-post="{{ p.id }}">Cancel what has not gone out</button>{% endif %}
++  </div></article>
++{% endfor %}
++{% for b in blasts %}
++  <article class="card-x post-row"><div class="card-x-body">
++    <p class="post-when">Email{% if b.scheduled_at %}, <time datetime="{{ b.scheduled_at.isoformat() }}Z" data-local>{{ b.scheduled_at.strftime('%b %d, %H:%M UTC') }}</time>{% endif %}</p>
++    <p><strong>{{ b.subject }}</strong>, {{ b.recipient_count }} recipient{{ '' if b.recipient_count == 1 else 's' }}</p>
++    <button class="btn btn-soft btn-sm" type="button" data-cancel-blast="{{ b.id }}">Cancel email</button>
++  </div></article>
++{% endfor %}
+ </div>
+ {% endblock %}
+ 
+ {% block scripts %}
+ <script>
+-document.querySelectorAll('[data-cancel-post]').forEach(btn => {
+-  btn.addEventListener('click', async () => {
+-    const ok = await TJ.confirm("Cancel this scheduled post? This can't be undone.", {
+-      title: 'Cancel scheduled post', okLabel: 'Yes, cancel', danger: true,
+-    });
+-    if (!ok) return;
+-    const id = btn.dataset.cancelPost;
+-    const data = await TJ.api.del(`/api/social/posts/${id}/cancel`, { successMsg: 'Cancelled' });
+-    if (data) location.reload();
+-  });
+-});
+-
+-document.querySelectorAll('[data-cancel-blast]').forEach(btn => {
+-  btn.addEventListener('click', async () => {
+-    const ok = await TJ.confirm("Cancel this scheduled email blast? This can't be undone.", {
+-      title: 'Cancel scheduled blast', okLabel: 'Yes, cancel', danger: true,
+-    });
+-    if (!ok) return;
+-    const id = btn.dataset.cancelBlast;
+-    const data = await TJ.api.del(`/api/email-blasts/${id}/cancel`, { successMsg: 'Cancelled' });
+-    if (data) location.reload();
+-  });
++document.querySelectorAll('time[data-local]').forEach(t => { t.textContent = new Date(t.dateTime).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}); });
++async function act(btn, ask, call) {
++  if (ask && !await TJ.confirm(ask, { title: 'Are you sure?', okLabel: 'Yes, cancel it', danger: true })) return;
++  const restore = TJ.btnLoading(btn, 'Working…');
++  const data = await call();
++  restore();
++  if (data) location.reload();
++}
++document.addEventListener('click', e => {
++  const b = e.target.closest('button'); if (!b) return;
++  if (b.dataset.retry) act(b, null, () => TJ.api.post(`/api/social/posts/${b.dataset.retry}/retry`, {}, { successMsg: 'Sending again' }));
++  if (b.dataset.cancelPost) act(b, "Channels that already have this post keep it.", () => TJ.api.del(`/api/social/posts/${b.dataset.cancelPost}/cancel`, { successMsg: 'Cancelled' }));
++  if (b.dataset.cancelBlast) act(b, "This email will not be sent.", () => TJ.api.del(`/api/email-blasts/${b.dataset.cancelBlast}/cancel`, { successMsg: 'Cancelled' }));
++  if (b.dataset.copy) navigator.clipboard.writeText(b.dataset.copy).then(() => TJ.notify.success('Caption copied'));
+ });
++if (document.querySelector('[data-state="publishing"], [data-state="processing"]')) setTimeout(() => location.reload(), 20000);
+ </script>
+ {% endblock %}
+diff --git a/templates/tiktok_approve.html b/templates/tiktok_approve.html
+new file mode 100644
+index 0000000..ce73abd
+--- /dev/null
++++ b/templates/tiktok_approve.html
+@@ -0,0 +1,73 @@
++{% extends "base.html" %}
++{% block title %}Approve for TikTok &middot; Gootier{% endblock %}
++{% block page_header %}
++<div class="page-header-row"><div>
++  <h1>Approve for TikTok</h1>
++  <p class="lede">Posting to <strong>{{ info.creator_nickname }}</strong>{% if post.scheduled_at %}, planned for <time datetime="{{ post.scheduled_at.isoformat() }}Z" data-local>{{ post.scheduled_at.strftime('%b %d, %H:%M UTC') }}</time>{% endif %}.</p>
++</div></div>
++{% endblock %}
++{% block content %}
++{% macro tick(name, text, disabled=False) %}
++<label class="tt-check{% if disabled %} is-off{% endif %}"><input type="checkbox" name="{{ name }}" value="1" {% if choices.get(name) %}checked{% endif %} {% if disabled %}disabled{% endif %}> <span>{{ text }}</span></label>
++{% endmacro %}
++<div class="tt-approve">
++  <div class="tt-preview">
++    {% if video %}<video src="{{ post.video_url }}" controls playsinline preload="metadata"></video>
++    {% else %}<img src="{{ post.image_url }}" alt="The picture that will be posted">{% endif %}
++  </div>
++  <form method="post" class="card-x"><div class="card-x-body">
++    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
++    {% if problems %}<div class="alert alert-danger" role="alert"><ul class="mb-0">{% for p in problems %}<li>{{ p }}</li>{% endfor %}</ul></div>{% endif %}
++    <label class="form-label" for="tt-title">Caption</label>
++    <textarea class="form-control mb-3" id="tt-title" name="title" rows="4" maxlength="2200">{{ choices.get("title") if choices else post.content }}</textarea>
++
++    <label class="form-label" for="tt-privacy">Who can see this post</label>
++    <select class="form-select mb-3" id="tt-privacy" name="privacy_level" required>
++      <option value="" {% if not choices.get("privacy_level") %}selected{% endif %} disabled>Choose one</option>
++      {% set names = {"PUBLIC_TO_EVERYONE": "Everyone", "MUTUAL_FOLLOW_FRIENDS": "Friends", "FOLLOWER_OF_CREATOR": "Followers", "SELF_ONLY": "Only you"} %}
++      {% for level in info.privacy_level_options %}<option value="{{ level }}" {% if choices.get("privacy_level") == level %}selected{% endif %}>{{ names.get(level, level) }}</option>{% endfor %}
++    </select>
++
++    <fieldset class="mb-3"><legend>Let people</legend>
++      {{ tick("allow_comment", "Comment", info.comment_disabled) }}
++      {% if video %}{{ tick("allow_duet", "Duet", info.duet_disabled) }}{{ tick("allow_stitch", "Stitch", info.stitch_disabled) }}{% endif %}
++    </fieldset>
++
++    <fieldset class="mb-3"><legend>About this post</legend>
++      {{ tick("ai_generated", "Made with AI") }}
++      {{ tick("disclose", "It promotes a brand, product or service") }}
++      <div id="tt-brand" hidden>
++        {{ tick("your_brand", "Your brand: you are promoting yourself or your own business") }}
++        {{ tick("branded_content", "Branded content: you are promoting another brand or a third party") }}
++        <p id="tt-label" role="status"></p>
++      </div>
++    </fieldset>
++
++    <p id="tt-consent">By posting, you agree to TikTok's <span id="tt-policy" hidden><a href="https://www.tiktok.com/legal/page/global/bc-policy/en" target="_blank" rel="noopener">Branded Content Policy</a> and </span><a href="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en" target="_blank" rel="noopener">Music Usage Confirmation</a>.</p>
++    <button class="btn tj-grad-btn" id="tt-go" type="submit">{% if post.scheduled_at and post.scheduled_at > now() %}Approve{% else %}Approve and post now{% endif %}</button>
++    <p class="mt-3 mb-0">After it goes out, TikTok may take a few minutes to process it before it shows on your profile.</p>
++  </div></form>
++</div>
++{% endblock %}
++{% block scripts %}
++<script>
++(function () {
++  const f = document.querySelector('.tt-approve form'), kind = {{ ('video' if video else 'photo')|tojson }};
++  const el = id => document.getElementById(id);
++  function sync() {
++    const on = f.disclose.checked, mine = f.your_brand.checked, paid = f.branded_content.checked;
++    const only = f.privacy_level.querySelector('option[value="SELF_ONLY"]');
++    el('tt-brand').hidden = !on;
++    if (only) { only.disabled = on && paid; only.title = only.disabled ? 'Branded content visibility cannot be set to private.' : ''; }
++    if (only && only.disabled && f.privacy_level.value === 'SELF_ONLY') f.privacy_level.value = '';
++    el('tt-label').textContent = !on ? '' : paid ? `Your ${kind} will be labeled as 'Paid partnership'`
++      : mine ? `Your ${kind} will be labeled as 'Promotional content'`
++      : 'You need to indicate if your content promotes yourself, a third party, or both.';
++    el('tt-policy').hidden = !(on && paid);
++    el('tt-go').disabled = !f.privacy_level.value || (on && !mine && !paid);
++  }
++  f.addEventListener('change', sync); sync();
++  document.querySelectorAll('time[data-local]').forEach(t => { t.textContent = new Date(t.dateTime).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}); });
++})();
++</script>
++{% endblock %}

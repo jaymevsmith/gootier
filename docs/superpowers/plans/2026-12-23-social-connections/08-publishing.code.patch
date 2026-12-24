@@ -1,0 +1,842 @@
+diff --git a/models.py b/models.py
+index dcbb07e..8702587 100644
+--- a/models.py
++++ b/models.py
+@@ -4,7 +4,7 @@ from datetime import datetime
+ from typing import Optional
+ 
+ from sqlalchemy import (
+-    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, inspect, text,
++    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, inspect, text,
+ )
+ from sqlalchemy.exc import IntegrityError, ProgrammingError
+ from sqlalchemy.orm import relationship
+@@ -273,6 +273,31 @@ class MediaUploadLink(Base):
+     media_file_id = Column(Integer, ForeignKey("media_files.id"), nullable=True)
+ 
+ 
++class PostTarget(Base):
++    """One post on one channel: the unit that is claimed, sent and reported."""
++    __tablename__ = "post_targets"
++    __table_args__ = (UniqueConstraint("post_id", "connection_id", name="uq_post_target"),)
++
++    id = Column(Integer, primary_key=True)
++    post_id = Column(Integer, ForeignKey("social_posts.id"), nullable=False, index=True)
++    connection_id = Column(Integer, ForeignKey("social_connections.id"), nullable=False, index=True)
++    platform = Column(String, nullable=False)
++    status = Column(String, nullable=False, default="queued", index=True)
++    options_json = Column(Text, nullable=True)     # title, privacy, disclosure choices
++    approved_at = Column(DateTime, nullable=True)  # TikTok Direct Post only
++    next_attempt_at = Column(DateTime, nullable=False, index=True)
++    claimed_at = Column(DateTime, nullable=True)
++    processing_since = Column(DateTime, nullable=True)
++    attempts = Column(Integer, nullable=False, default=0)
++    provider_ref = Column(String, nullable=True)   # container id, publish id, video urn
++    external_id = Column(String, nullable=True)
++    url = Column(String, nullable=True)
++    error_code = Column(String, nullable=True)
++    message = Column(Text, nullable=True)          # customer-safe sentence
++    published_at = Column(DateTime, nullable=True)
++    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
++
++
+ class DataDeletionRequest(Base):
+     __tablename__ = "data_deletion_requests"
+ 
+@@ -371,6 +396,8 @@ KNOWN_ENV_KEYS = [
+ 
+     ("META_LOGIN_CONFIG_ID",   "social",  False, False, "Facebook Login for Business configuration ID. When set, it replaces the permission list in the sign-in link."),
+     ("TIKTOK_SCOPES",          "social",  False, False, "TikTok permissions to ask for. Default user.info.basic,video.upload. Add video.publish only after TikTok approves it."),
++    ("OPEN_PLATFORMS",         "social",  False, False, "Platforms customers may connect, comma separated: facebook,instagram,linkedin,youtube,tiktok. Default linkedin. The rest say Coming soon; administrators can always connect."),
++    ("TIKTOK_POST_MODE",       "social",  False, False, "inbox (default) sends a draft to the customer's TikTok inbox. direct posts it after the customer approves; only after TikTok's audit."),
+     ("MEDIA_BUCKET",           "core",    False, False, "Private S3 bucket for customers' pictures and videos."),
+     ("MEDIA_BUCKET_REGION",    "core",    False, False, "Region of MEDIA_BUCKET. Default us-east-1."),
+ 
+diff --git a/services/publishing/__init__.py b/services/publishing/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/services/publishing/engine.py b/services/publishing/engine.py
+new file mode 100644
+index 0000000..e9e299b
+--- /dev/null
++++ b/services/publishing/engine.py
+@@ -0,0 +1,205 @@
++"""Claims, sends, checks and records post targets. The only caller of the platform modules."""
++import json
++import logging
++from datetime import datetime, timedelta
++from typing import Iterable, Optional
++
++import httpx
++from sqlalchemy.orm import Session
++
++from models import MediaJob, SocialConnection, SocialPost, PostTarget, User
++from services.connections import ReconnectNeeded, fresh_token
++from services.media_library import MediaProblem, find_owned, import_from_url, public_url
++from services.publishing import tiktok
++from services.publishing.linkedin import LinkedIn
++from services.publishing.meta import Facebook, Instagram
++from services.publishing.types import Job, OutcomeUnknown, Result
++from services.publishing.youtube import YouTube
++
++logger = logging.getLogger("gootier.publishing")
++
++PLATFORMS = {"facebook": Facebook(), "instagram": Instagram(), "linkedin": LinkedIn(),
++             "youtube": YouTube(), "tiktok": tiktok.TikTok()}
++MAX_ATTEMPTS = 3
++STALE_AFTER = timedelta(minutes=15)
++PROCESSING_LIMIT = timedelta(minutes=30)
++APPROVAL_LIMIT = timedelta(days=7)
++DONE_OK = {"published", "delivered"}
++OPEN = {"queued", "publishing", "processing", "needs_approval"}
++UNKNOWN = "This may have gone out. Check the account before posting again."
++
++
++def validate(connections: Iterable[SocialConnection], *, text: str, link_url: Optional[str], image, video,
++             options: dict) -> list[str]:
++    """Problems to show before saving. Each sentence names its platform."""
++    problems = []
++    for platform in dict.fromkeys(c.platform for c in connections):
++        problems += PLATFORMS[platform].validate(text=text, link_url=link_url, image=image, video=video,
++                                                 options=options.get(platform) or {})
++    problems += [f"{c.account_name} needs to be reconnected first." for c in connections if c.status != "active"]
++    return problems
++
++
++def create_targets(db: Session, post: SocialPost, connections: Iterable[SocialConnection], options: dict) -> None:
++    """One row per channel. The caller commits, together with the post."""
++    for conn in connections:
++        opts = options.get(conn.platform) or {}
++        waiting = conn.platform == "tiktok" and tiktok.needs_approval(opts, db)
++        db.add(PostTarget(post_id=post.id, connection_id=conn.id, platform=conn.platform,
++                          status="needs_approval" if waiting else "queued", options_json=json.dumps(opts),
++                          next_attempt_at=post.scheduled_at or datetime.utcnow()))
++
++
++def claim(db: Session, target_id: int, from_status: str, now: datetime) -> bool:
++    """True for exactly one caller, however many workers ask."""
++    changed = db.query(PostTarget).filter(
++        PostTarget.id == target_id, PostTarget.status == from_status, PostTarget.next_attempt_at <= now,
++    ).update({"status": "publishing", "claimed_at": now}, synchronize_session=False)
++    db.commit()
++    return changed == 1
++
++
++def rollup(db: Session, post: SocialPost) -> None:
++    targets = db.query(PostTarget).filter(PostTarget.post_id == post.id).order_by(PostTarget.id).all()
++    live = [t for t in targets if t.status != "cancelled"]
++    if not live:
++        post.status = "cancelled" if targets else "failed"
++    elif any(t.status in OPEN for t in live):
++        post.status = "pending" if all(t.status in ("queued", "needs_approval") for t in live) else "publishing"
++    else:
++        good = sum(t.status in DONE_OK for t in live)
++        post.status = "published" if good == len(live) else "partial" if good else "failed"
++        post.published_at = post.published_at or datetime.utcnow()
++    post.publish_results = json.dumps({str(t.connection_id): {
++        "success": t.status in DONE_OK, "platform": t.platform, "post_id": t.external_id,
++        "url": t.url, "error": t.message if t.status == "failed" else None} for t in live})
++    db.commit()
++
++
++def _record(db: Session, target: PostTarget, result: Result, now: datetime) -> None:
++    target.message, target.error_code = result.message, result.code
++    target.provider_ref = result.ref or target.provider_ref
++    if result.state == "retry":
++        target.attempts += 1
++        if target.attempts >= MAX_ATTEMPTS:
++            target.status = "failed"
++        else:
++            wait = timedelta(hours=24) if result.code == "daily_limit" else timedelta(minutes=5 * 3 ** (target.attempts - 1))
++            target.status, target.next_attempt_at = "queued", now + wait
++        return
++    target.status = result.state
++    if result.state == "processing":
++        target.processing_since = target.processing_since or now
++        target.next_attempt_at = now + timedelta(seconds=50)
++        if now - target.processing_since > PROCESSING_LIMIT:
++            target.status, target.error_code, target.message = "failed", "timeout", UNKNOWN
++    elif result.state == "needs_approval":
++        target.approved_at = None
++        opts = json.loads(target.options_json or "{}")
++        opts.pop("privacy_level", None)
++        target.options_json = json.dumps(opts)
++    elif result.state in DONE_OK:
++        target.external_id, target.url, target.published_at = result.external_id, result.url, now
++
++
++async def _media(db: Session, post: SocialPost):
++    """(image, video), "wait" while AI media is still rendering, or MediaProblem."""
++    for slot in ("image", "video"):
++        job_id = getattr(post, f"{slot}_job_id")
++        if not job_id or getattr(post, f"{slot}_url"):
++            continue
++        job = db.get(MediaJob, job_id)
++        if job is not None and job.status in ("queued", "running"):
++            return "wait"
++        if job is None or job.status != "done" or not job.result_url:
++            raise MediaProblem("The picture or video for this post could not be made, so nothing was posted.")
++        setattr(post, f"{slot}_url", job.result_url)
++    owner, found = db.get(User, post.user_id), []
++    for slot in ("image", "video"):
++        url = getattr(post, f"{slot}_url")
++        media = None
++        if url:
++            media = find_owned(db, post.user_id, url)
++            if media is None:
++                media = await import_from_url(db, owner, url, source="generated")
++                setattr(post, f"{slot}_url", public_url(media, db))
++        found.append(media)
++    db.commit()
++    return tuple(found)
++
++
++async def run_target(db: Session, target_id: int, from_status: str, now: Optional[datetime] = None) -> None:
++    now = now or datetime.utcnow()
++    target = db.get(PostTarget, target_id)
++    post = db.get(SocialPost, target.post_id)
++    try:
++        media = await _media(db, post)
++        if media == "wait":
++            return                                  # not claimed: next tick looks again
++        problem = " ".join(PLATFORMS[target.platform].validate(     # AI media was not there to check at save time
++            text=post.content, link_url=post.link_url, image=media[0], video=media[1],
++            options=json.loads(target.options_json or "{}")))
++    except MediaProblem as exc:
++        media, problem = (None, None), str(exc)
++    if not claim(db, target_id, from_status, now):
++        return                                      # another worker has it
++    db.refresh(target)
++    if problem:
++        result = Result("failed", code="media", message=problem)
++    else:
++        result = await _attempt(db, target, post, media, from_status)
++    _record(db, target, result, now)
++    db.commit()
++    rollup(db, post)
++
++
++async def _attempt(db, target, post, media, from_status) -> Result:
++    module, conn = PLATFORMS[target.platform], db.get(SocialConnection, target.connection_id)
++    try:
++        token = await fresh_token(db, conn.id)
++        job = Job(connection=conn, token=token, text=post.content, link_url=post.link_url, image=media[0],
++                  video=media[1], options=json.loads(target.options_json or "{}"), ref=target.provider_ref)
++        return await (module.poll(job) if from_status == "processing" else module.start(job))
++    except ReconnectNeeded as exc:
++        db.refresh(conn)
++        if conn.is_active:
++            conn.status, conn.status_reason = "needs_reconnect", exc.reason
++        return Result("failed", code="reconnect", message=f"{module.label} needs to be connected again. Reconnect it, then retry this post.")
++    except OutcomeUnknown:
++        return Result("failed", code="outcome_unknown", message=UNKNOWN)
++    except httpx.TransportError:
++        if from_status == "processing":
++            return Result("processing", ref=target.provider_ref)
++        return Result("retry", code="busy", message=f"{module.label} is not answering. Gootier will try again shortly.")
++    except Exception:
++        logger.exception("target %s crashed", target.id)
++        return Result("failed", code="outcome_unknown", message=UNKNOWN)
++
++
++def sweep(db: Session, now: Optional[datetime] = None) -> None:
++    """Close targets a dead worker left behind and approvals nobody gave."""
++    now = now or datetime.utcnow()
++    stale = db.query(PostTarget).filter(PostTarget.status == "publishing", PostTarget.claimed_at < now - STALE_AFTER).all()
++    late = db.query(PostTarget).filter(PostTarget.status == "needs_approval", PostTarget.next_attempt_at < now - APPROVAL_LIMIT).all()
++    for target in stale:
++        target.status, target.error_code, target.message = "failed", "outcome_unknown", UNKNOWN
++    for target in late:
++        target.status, target.error_code = "failed", "approval_expired"
++        target.message = "This TikTok post was never approved, so it was not sent."
++    db.commit()
++    for post_id in {t.post_id for t in stale + late}:
++        rollup(db, db.get(SocialPost, post_id))
++
++
++async def process_due(db: Session, limit: int = 20) -> None:
++    now = datetime.utcnow()
++    sweep(db, now)
++    due = db.query(PostTarget.id, PostTarget.status).filter(
++        PostTarget.status.in_(("queued", "processing")), PostTarget.next_attempt_at <= now,
++    ).order_by(PostTarget.next_attempt_at).limit(limit).all()
++    for target_id, status in due:
++        try:
++            await run_target(db, target_id, status)
++        except Exception:                           # one bad post must not stop the rest
++            db.rollback()
++            logger.exception("could not run target %s", target_id)
+diff --git a/services/publishing/linkedin.py b/services/publishing/linkedin.py
+new file mode 100644
+index 0000000..cf3bf3f
+--- /dev/null
++++ b/services/publishing/linkedin.py
+@@ -0,0 +1,126 @@
++"""LinkedIn personal profiles through the versioned /rest API."""
++import asyncio
++import re
++from urllib.parse import quote, urlsplit
++
++import httpx
++
++from services.connections import ReconnectNeeded
++from services.publishing.types import Job, Result, final_call, http_client
++from services.storage import get_storage
++
++API = "https://api.linkedin.com/rest"
++VERSION = "202611"      # supported until 2027-11-16: raise it before then
++_RESERVED = re.compile(r"([\\|{}@\[\]()<>*_~])|(#)(?!\w)")
++
++
++def escape(text: str) -> str:
++    """LinkedIn drops everything after an unescaped reserved character. Hashtags stay live."""
++    return _RESERVED.sub(lambda m: "\\" + m.group(0), text)
++
++
++def _headers(token: str) -> dict:
++    return {"Authorization": f"Bearer {token}", "Linkedin-Version": VERSION,
++            "X-Restli-Protocol-Version": "2.0.0"}
++
++
++def refusal(resp: httpx.Response) -> Result:
++    if resp.status_code == 401:
++        raise ReconnectNeeded("expired")
++    if resp.status_code == 429:
++        return Result("failed", code="daily_limit", message="LinkedIn's posting limit was reached. Try again tomorrow.")
++    if resp.status_code == 403:
++        return Result("failed", code="permission", message="LinkedIn says Gootier may not post here. Reconnect LinkedIn and choose Allow.")
++    if resp.status_code >= 500:
++        return Result("retry", code="busy", message="LinkedIn is not answering. Gootier will try again shortly.")
++    return Result("failed", code="refused", message="LinkedIn did not accept this post. Check the text and media, then try again.")
++
++
++async def _bytes(media, start: int, end: int) -> bytes:
++    """Off the event loop: the web server shares it."""
++    return await asyncio.to_thread(lambda: b"".join(get_storage().read(media.storage_key, start, end)))
++
++
++class LinkedIn:
++    label = "LinkedIn"
++
++    def validate(self, *, text, link_url, image, video, options) -> list[str]:
++        problems = []
++        if len(text) > 3000:
++            problems.append("LinkedIn posts can be up to 3,000 characters.")
++        if video and not 3 <= (video.duration_seconds or 0) <= 1800:
++            problems.append("LinkedIn videos must be 3 seconds to 30 minutes long.")
++        return problems
++
++    async def start(self, job: Job) -> Result:
++        owner = f"urn:li:person:{job.connection.page_id}"
++        async with http_client(180.0) as client:
++            client.headers.update(_headers(job.token))
++            if job.video:
++                return await self._upload_video(client, job, owner)
++            content = None
++            if job.image:
++                init = await client.post(f"{API}/images?action=initializeUpload",
++                                         json={"initializeUploadRequest": {"owner": owner}})
++                if init.status_code >= 400:
++                    return refusal(init)
++                value = init.json()["value"]
++                put = await client.put(value["uploadUrl"], content=await _bytes(job.image, 0, job.image.size_bytes - 1))
++                if put.status_code >= 400:
++                    return refusal(put)
++                content = {"media": {"id": value["image"]}}
++            elif job.link_url:
++                content = {"article": {"source": job.link_url, "title": urlsplit(job.link_url).netloc}}
++            return await self._post(client, job, owner, content)
++
++    async def _upload_video(self, client, job: Job, owner: str) -> Result:
++        init = await client.post(f"{API}/videos?action=initializeUpload", json={"initializeUploadRequest": {
++            "owner": owner, "fileSizeBytes": job.video.size_bytes, "uploadCaptions": False, "uploadThumbnail": False}})
++        if init.status_code >= 400:
++            return refusal(init)
++        value, etags = init.json()["value"], []
++        for part in value["uploadInstructions"]:
++            put = await client.put(part["uploadUrl"], content=await _bytes(job.video, part["firstByte"], part["lastByte"]))
++            if put.status_code >= 400:
++                return refusal(put)
++            etags.append(put.headers["etag"].strip('"'))
++        done = await client.post(f"{API}/videos?action=finalizeUpload", json={"finalizeUploadRequest": {
++            "video": value["video"], "uploadToken": value.get("uploadToken", ""), "uploadedPartIds": etags}})
++        if done.status_code >= 400:
++            return refusal(done)
++        return Result("processing", ref=value["video"], message="LinkedIn is preparing the video.")
++
++    async def poll(self, job: Job) -> Result:
++        async with http_client() as client:
++            client.headers.update(_headers(job.token))
++            state = await client.get(f"{API}/videos/{quote(job.ref, safe='')}")
++            # A member-only token may not be allowed to read the state (403). Then the
++            # post itself is the test: LinkedIn refuses it while the video is not ready.
++            if state.status_code == 200:
++                status = state.json().get("status")
++                if status == "PROCESSING_FAILED":
++                    return Result("failed", code="media_rejected", message="LinkedIn could not process this video. Try an MP4 (H.264).")
++                if status != "AVAILABLE":
++                    return Result("processing", ref=job.ref)
++            elif state.status_code != 403:
++                refused = refusal(state)
++                return Result("processing", ref=job.ref) if refused.state == "retry" else refused
++            sent = await self._post(client, job, f"urn:li:person:{job.connection.page_id}", {"media": {"id": job.ref}})
++            if state.status_code == 403 and sent.code == "refused":
++                return Result("processing", ref=job.ref)
++            return sent
++
++    async def _post(self, client, job: Job, owner: str, content) -> Result:
++        text = escape(job.text)
++        if job.link_url and (job.image or job.video):
++            text = f"{text}\n\n{escape(job.link_url)}"
++        body = {"author": owner, "commentary": text, "visibility": "PUBLIC", "lifecycleState": "PUBLISHED",
++                "isReshareDisabledByAuthor": False,
++                "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [], "thirdPartyDistributionChannels": []}}
++        if content:
++            body["content"] = content
++        resp = await final_call(client.post(f"{API}/posts", json=body))
++        if resp.status_code >= 400:
++            return refusal(resp)
++        urn = resp.headers.get("x-restli-id")
++        return Result("published", external_id=urn, url=f"https://www.linkedin.com/feed/update/{urn}" if urn else None)
+diff --git a/services/publishing/meta.py b/services/publishing/meta.py
+new file mode 100644
+index 0000000..19a4662
+--- /dev/null
++++ b/services/publishing/meta.py
+@@ -0,0 +1,117 @@
++"""Facebook Pages and Instagram. Both use a Page token and share error codes."""
++import httpx
++
++from services.connections import ReconnectNeeded
++from services.media_library import public_url
++from services.meta_graph import GRAPH, error_of
++from services.publishing.types import Job, Result, final_call, http_client
++
++
++def refusal(resp: httpx.Response, label: str) -> Result:
++    code, _sub = error_of(resp)
++    if code in (190, 102):
++        raise ReconnectNeeded("expired")
++    if code in (4, 17, 32, 613) or resp.status_code == 429:
++        return Result("retry", code="busy", message=f"{label} is limiting requests. Gootier will try again shortly.")
++    if code == 10 or 200 <= code <= 299:
++        return Result("failed", code="permission",
++                      message=f"{label} says Gootier may not post here. Reconnect the account and leave every permission on.")
++    if code == 368:
++        return Result("failed", code="blocked", message=f"{label} has temporarily blocked posting from this account.")
++    if code == 506:
++        return Result("failed", code="duplicate", message=f"{label} refused this as a duplicate of a recent post.")
++    return Result("failed", code="refused", message=f"{label} did not accept this post. Check the text and media, then try again.")
++
++
++class Facebook:
++    label = "Facebook"
++
++    def validate(self, *, text, link_url, image, video, options) -> list[str]:
++        return []
++
++    async def start(self, job: Job) -> Result:
++        page, auth = job.connection.page_id, {"access_token": job.token}
++        if job.video:
++            path, data = "videos", {"file_url": public_url(job.video), "description": job.text}
++        elif job.image:
++            path, data = "photos", {"url": public_url(job.image), "caption": job.text}
++        else:
++            path, data = "feed", {"message": job.text, **({"link": job.link_url} if job.link_url else {})}
++        if job.link_url and path != "feed":
++            key = "description" if job.video else "caption"
++            data[key] = f"{job.text}\n\n{job.link_url}"
++        async with http_client(120.0) as client:
++            resp = await final_call(client.post(f"{GRAPH}/{page}/{path}", data={**data, **auth}))
++        if resp.status_code >= 400:
++            return refusal(resp, self.label)
++        body = resp.json()
++        post_id = body.get("post_id") or body.get("id")
++        return Result("published", external_id=post_id, url=f"https://www.facebook.com/{post_id}")
++
++    async def poll(self, job: Job) -> Result:
++        raise NotImplementedError("Facebook posts never wait")
++
++
++class Instagram:
++    label = "Instagram"
++
++    def validate(self, *, text, link_url, image, video, options) -> list[str]:
++        problems = []
++        if not image and not video:
++            problems.append("Instagram needs a picture or a video.")
++        if len(text) > 2200:
++            problems.append("Instagram captions can be up to 2,200 characters.")
++        if image and not video and image.width and image.height:
++            if not 0.8 <= image.width / image.height <= 1.91:
++                problems.append("Instagram pictures must be between 4:5 (portrait) and 1.91:1 (wide). Crop this one first.")
++        if video and not 3 <= (video.duration_seconds or 0) <= 900:
++            problems.append("Instagram videos must be 3 seconds to 15 minutes long.")
++        return problems
++
++    async def start(self, job: Job) -> Result:
++        ig, auth = job.connection.page_id, {"access_token": job.token}
++        caption = f"{job.text}\n\n{job.link_url}" if job.link_url else job.text
++        data = ({"media_type": "REELS", "video_url": public_url(job.video)} if job.video
++                else {"image_url": public_url(job.image)})
++        async with http_client() as client:
++            limit = await client.get(f"{GRAPH}/{ig}/content_publishing_limit",
++                                     params={**auth, "fields": "config,quota_usage"})
++            if limit.status_code == 200:
++                row = (limit.json().get("data") or [{}])[0]
++                total = (row.get("config") or {}).get("quota_total")
++                if total and row.get("quota_usage", 0) >= total:
++                    return Result("failed", code="daily_limit",
++                                  message="This Instagram account has reached its posting limit for 24 hours. Schedule this for tomorrow.")
++            made = await client.post(f"{GRAPH}/{ig}/media", data={**data, "caption": caption, **auth})
++        if made.status_code >= 500:
++            return Result("retry", code="busy", message="Instagram is not answering. Gootier will try again shortly.")
++        if made.status_code >= 400:
++            return refusal(made, self.label)
++        return Result("processing", ref=made.json()["id"], message="Instagram is preparing the media.")
++
++    async def poll(self, job: Job) -> Result:
++        auth = {"access_token": job.token}
++        async with http_client() as client:
++            state = await client.get(f"{GRAPH}/{job.ref}", params={**auth, "fields": "status_code"})
++            if state.status_code >= 500:
++                return Result("processing", ref=job.ref)
++            if state.status_code >= 400:
++                return refusal(state, self.label)
++            code = state.json().get("status_code")
++            if code == "IN_PROGRESS":
++                return Result("processing", ref=job.ref)
++            if code != "FINISHED":      # ERROR, EXPIRED, or anything new: never publish it
++                return Result("failed", code="media_rejected",
++                              message="Instagram could not process this file. Try an MP4 (H.264) or a JPEG, then post again.")
++            sent = await final_call(client.post(f"{GRAPH}/{job.connection.page_id}/media_publish",
++                                                data={"creation_id": job.ref, **auth}))
++            if sent.status_code >= 400:
++                return refusal(sent, self.label)
++            media_id = sent.json()["id"]
++            url = None
++            try:
++                link = await client.get(f"{GRAPH}/{media_id}", params={**auth, "fields": "permalink"})
++                url = link.json().get("permalink") if link.status_code == 200 else None
++            except (httpx.HTTPError, ValueError):
++                pass                    # it is live; a missing link must not look like a failure
++        return Result("published", external_id=media_id, url=url)
+diff --git a/services/publishing/tiktok.py b/services/publishing/tiktok.py
+new file mode 100644
+index 0000000..6fa61cf
+--- /dev/null
++++ b/services/publishing/tiktok.py
+@@ -0,0 +1,151 @@
++"""TikTok. `inbox` sends a draft the customer finishes in TikTok; `direct` posts it
++with choices the customer made on Gootier's approval screen."""
++from typing import Optional
++
++import httpx
++
++from services.connections import ReconnectNeeded
++from services.env_config import get_env
++from services.media_library import public_url
++from services.publishing.types import Job, Result, final_call, http_client
++
++API = "https://open.tiktokapis.com/v2"
++GONE = {"access_token_invalid", "auth_removed", "scope_not_authorized", "scope_permission_missed"}
++MESSAGES = {
++    "url_ownership_unverified": "TikTok could not fetch the file from Gootier. We have been told; please try again later.",
++    "spam_risk_too_many_pending_share": "There are already 5 drafts waiting in this TikTok inbox. Post or delete some, then try again.",
++    "spam_risk_too_many_posts": "This TikTok account has reached its posting limit for 24 hours.",
++    "spam_risk_user_banned_from_posting": "TikTok has stopped this account from posting.",
++    "reached_active_user_cap": "TikTok's limit for today was reached. Please schedule this for tomorrow.",
++    "unaudited_client_can_only_post_to_private_accounts": "TikTok only accepts posts from private accounts at the moment.",
++    "duration_check_failed": "This video is too long for this TikTok account.",
++    "file_format_check_failed": "TikTok does not accept this file type. Use an MP4 (H.264).",
++    "frame_rate_check_failed": "TikTok needs a video between 23 and 60 frames a second.",
++    "picture_size_check_failed": "TikTok did not accept this picture's size.",
++    "publish_cancelled": "This post was cancelled in TikTok.",
++}
++
++
++def mode(db=None) -> str:
++    return "direct" if get_env("TIKTOK_POST_MODE", "inbox", db=db) == "direct" else "inbox"
++
++
++def needs_approval(options: dict, db=None) -> bool:
++    return mode(db) == "direct" and not options.get("privacy_level")
++
++
++def _headers(token: str) -> dict:
++    return {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8"}
++
++
++def _code(resp: httpx.Response) -> str:
++    """TikTok can refuse with HTTP 200, so the body decides."""
++    try:
++        return (resp.json().get("error") or {}).get("code") or "ok"
++    except (ValueError, AttributeError):
++        return "unreadable"
++
++
++def refusal(code: str) -> Result:
++    if code in GONE:
++        raise ReconnectNeeded("expired")
++    if code in ("rate_limit_exceeded", "internal_error", "internal"):
++        return Result("retry", code="busy", message="TikTok is busy. Gootier will try again shortly.")
++    if code == "privacy_level_option_mismatch":
++        return Result("needs_approval", code=code, message="TikTok changed who can see posts from this account. Please choose again.")
++    return Result("failed", code=code, message=MESSAGES.get(code, "TikTok did not accept this post. Check the file, then try again."))
++
++
++async def creator_info(token: str) -> tuple[Optional[dict], Optional[str]]:
++    """(info, None) or (None, error code). Asked when the approval screen opens and
++    again right before posting."""
++    async with http_client() as client:
++        resp = await client.post(f"{API}/post/publish/creator_info/query/", headers=_headers(token))
++    code = _code(resp)
++    return (resp.json()["data"], None) if code == "ok" and resp.status_code == 200 else (None, code)
++
++
++def approval_problems(options: dict, info: dict, video) -> list[str]:
++    """What must be right before Approve is accepted. The browser checks it too; this one counts."""
++    problems = []
++    if options.get("privacy_level") not in (info.get("privacy_level_options") or []):
++        problems.append("Choose who can see this post.")
++    if options.get("disclose"):
++        if not (options.get("your_brand") or options.get("branded_content")):
++            problems.append("You need to indicate if your content promotes yourself, a third party, or both.")
++        if options.get("branded_content") and options.get("privacy_level") == "SELF_ONLY":
++            problems.append("Branded content visibility cannot be set to private.")
++    limit = info.get("max_video_post_duration_sec")
++    if video and limit and (video.duration_seconds or 0) > limit:
++        problems.append(f"This TikTok account can post videos up to {limit // 60} minutes long.")
++    return problems
++
++
++class TikTok:
++    label = "TikTok"
++
++    def validate(self, *, text, link_url, image, video, options) -> list[str]:
++        problems = []
++        if not image and not video:
++            problems.append("TikTok needs a video or a picture.")
++        if len(text) > (2200 if video else 4000):
++            problems.append("TikTok captions can be up to 2,200 characters.")
++        return problems
++
++    async def start(self, job: Job) -> Result:
++        direct, opts = mode() == "direct", job.options
++        if direct:
++            if needs_approval(opts):
++                return Result("needs_approval", code="approval", message="Approve this post for TikTok.")
++            info, code = await creator_info(job.token)
++            if code:
++                return refusal(code)
++            if approval_problems(opts, info, job.video):
++                return refusal("privacy_level_option_mismatch")
++        if job.video:
++            path = "video/init/" if direct else "inbox/video/init/"
++            body = {"source_info": {"source": "PULL_FROM_URL", "video_url": public_url(job.video)}}
++            if direct:
++                body["post_info"] = {**self._choices(opts), "title": opts.get("title") or job.text,
++                                     "disable_duet": not opts.get("allow_duet"),
++                                     "disable_stitch": not opts.get("allow_stitch"),
++                                     "is_aigc": bool(opts.get("ai_generated"))}
++        else:
++            path = "content/init/"
++            info_block = {"title": (opts.get("title") or "")[:90], "description": job.text}
++            if direct:
++                info_block.update(self._choices(opts))
++            body = {"media_type": "PHOTO", "post_mode": "DIRECT_POST" if direct else "MEDIA_UPLOAD", "post_info": info_block,
++                    "source_info": {"source": "PULL_FROM_URL", "photo_cover_index": 0, "photo_images": [public_url(job.image)]}}
++            if direct:
++                body["is_aigc"] = bool(opts.get("ai_generated"))
++        async with http_client() as client:
++            resp = await final_call(client.post(f"{API}/post/publish/{path}", headers=_headers(job.token), json=body))
++        code = _code(resp)
++        if code != "ok":
++            return refusal(code)
++        return Result("processing", ref=resp.json()["data"]["publish_id"], message="TikTok is processing the file.")
++
++    @staticmethod
++    def _choices(opts: dict) -> dict:
++        return {"privacy_level": opts["privacy_level"], "disable_comment": not opts.get("allow_comment"),
++                "brand_organic_toggle": bool(opts.get("disclose") and opts.get("your_brand")),
++                "brand_content_toggle": bool(opts.get("disclose") and opts.get("branded_content"))}
++
++    async def poll(self, job: Job) -> Result:
++        async with http_client() as client:
++            resp = await client.post(f"{API}/post/publish/status/fetch/", headers=_headers(job.token), json={"publish_id": job.ref})
++        code = _code(resp)
++        if code in ("rate_limit_exceeded", "internal_error", "unreadable"):
++            return Result("processing", ref=job.ref)
++        if code != "ok":
++            return refusal(code)
++        data = resp.json()["data"]
++        if data["status"] == "SEND_TO_USER_INBOX":
++            return Result("delivered", ref=job.ref, message="Sent to your TikTok inbox. Open TikTok to add the caption and post it.")
++        if data["status"] == "PUBLISH_COMPLETE":
++            ids = data.get("publicaly_available_post_id") or []     # TikTok's own spelling
++            return Result("published", external_id=str(ids[0]) if ids else job.ref)
++        if data["status"] == "FAILED":
++            return refusal(data.get("fail_reason") or "unknown")
++        return Result("processing", ref=job.ref)
+diff --git a/services/publishing/types.py b/services/publishing/types.py
+new file mode 100644
+index 0000000..66a199f
+--- /dev/null
++++ b/services/publishing/types.py
+@@ -0,0 +1,52 @@
++from dataclasses import dataclass, field
++from typing import Optional
++
++import httpx
++
++from models import MediaFile, SocialConnection
++
++
++@dataclass(frozen=True)
++class Job:
++    connection: SocialConnection
++    token: str
++    text: str
++    link_url: Optional[str] = None
++    image: Optional[MediaFile] = None
++    video: Optional[MediaFile] = None
++    options: dict = field(default_factory=dict)
++    ref: Optional[str] = None
++
++
++@dataclass(frozen=True)
++class Result:
++    """state: published | delivered | processing | failed | retry | needs_approval.
++    `retry` promises that nothing was posted. `message` is shown to the customer."""
++    state: str
++    external_id: Optional[str] = None
++    url: Optional[str] = None
++    ref: Optional[str] = None
++    code: Optional[str] = None
++    message: Optional[str] = None
++
++
++class OutcomeUnknown(Exception):
++    """The call that makes the post public left us with no answer."""
++
++
++async def final_call(awaitable) -> httpx.Response:
++    """Wrap the ONE request that publishes. No connection means not sent; silence
++    or a 5xx means it may have been, and it must not be repeated."""
++    try:
++        resp = await awaitable
++    except (httpx.ConnectError, httpx.ConnectTimeout):
++        raise
++    except httpx.TransportError as exc:
++        raise OutcomeUnknown from exc
++    if resp.status_code >= 500:
++        raise OutcomeUnknown
++    return resp
++
++
++def http_client(timeout: float = 60.0) -> httpx.AsyncClient:
++    return httpx.AsyncClient(timeout=timeout)
+diff --git a/services/publishing/youtube.py b/services/publishing/youtube.py
+new file mode 100644
+index 0000000..2849252
+--- /dev/null
++++ b/services/publishing/youtube.py
+@@ -0,0 +1,98 @@
++"""YouTube uploads: resumable, with choices the customer made themselves."""
++import asyncio
++
++import httpx
++
++from services.connections import ReconnectNeeded
++from services.publishing.types import Job, OutcomeUnknown, Result, http_client
++from services.storage import get_storage
++
++UPLOAD = "https://www.googleapis.com/upload/youtube/v3/videos"
++CHUNK = 8 * 1024 * 1024         # a multiple of 256 KB, as the protocol requires
++PRIVACY = ("public", "unlisted", "private")
++
++
++def refusal(resp: httpx.Response) -> Result:
++    try:
++        reason = resp.json()["error"]["errors"][0]["reason"]
++    except (ValueError, KeyError, IndexError, TypeError):
++        reason = ""
++    if resp.status_code == 401:
++        raise ReconnectNeeded("expired")
++    if reason in ("quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded") or resp.status_code == 429:
++        return Result("retry", code="daily_limit", message="YouTube's daily upload limit was reached. Gootier will try again tomorrow.")
++    if reason == "uploadLimitExceeded":
++        return Result("failed", code="daily_limit", message="This channel has reached YouTube's own upload limit. Try again tomorrow.")
++    if resp.status_code == 403:
++        return Result("failed", code="permission", message="YouTube says Gootier may not upload here. Reconnect YouTube.")
++    if resp.status_code >= 500:
++        return Result("retry", code="busy", message="YouTube is not answering. Gootier will try again shortly.")
++    return Result("failed", code="refused", message="YouTube did not accept this video. Check the title, description and file.")
++
++
++class YouTube:
++    label = "YouTube"
++
++    def validate(self, *, text, link_url, image, video, options) -> list[str]:
++        problems, title = [], (options.get("title") or "").strip()
++        if not video:
++            problems.append("YouTube needs a video.")
++        if not title:
++            problems.append("YouTube needs a title.")
++        elif len(title) > 100 or "<" in title or ">" in title:
++            problems.append("YouTube titles can be up to 100 characters, without < or >.")
++        if options.get("privacy") not in PRIVACY:
++            problems.append("Choose who can see the YouTube video: public, unlisted or private.")
++        if not isinstance(options.get("made_for_kids"), bool):
++            problems.append("Say whether the YouTube video is made for kids.")
++        if len(self._description(text, link_url).encode()) > 5000 or "<" in text or ">" in text:
++            problems.append("YouTube descriptions can be up to 5,000 bytes, without < or >.")
++        return problems
++
++    @staticmethod
++    def _description(text, link_url) -> str:
++        return f"{text}\n\n{link_url}" if link_url else text
++
++    async def start(self, job: Job) -> Result:
++        size, opts = job.video.size_bytes, job.options
++        status = {"privacyStatus": opts["privacy"], "selfDeclaredMadeForKids": opts["made_for_kids"]}
++        if opts.get("ai_generated"):
++            status["containsSyntheticMedia"] = True
++        meta = {"snippet": {"title": opts["title"].strip(), "categoryId": "22",
++                            "description": self._description(job.text, job.link_url)}, "status": status}
++        async with http_client(180.0) as client:
++            begun = await client.post(UPLOAD, params={"uploadType": "resumable", "part": "snippet,status"}, json=meta,
++                                      headers={"Authorization": f"Bearer {job.token}", "X-Upload-Content-Type": "video/mp4",
++                                               "X-Upload-Content-Length": str(size)})
++            if begun.status_code >= 400:
++                return refusal(begun)
++            session, sent, stalls = begun.headers["location"], 0, 0
++            while True:
++                end = min(sent + CHUNK, size) - 1
++                block = await asyncio.to_thread(
++                    lambda a=sent, b=end: b"".join(get_storage().read(job.video.storage_key, a, b)))
++                try:
++                    resp = await client.put(session, content=block, headers={"Content-Range": f"bytes {sent}-{end}/{size}"})
++                    if resp.status_code >= 500:
++                        raise httpx.ReadError("server error")
++                except httpx.TransportError:
++                    stalls += 1
++                    if stalls > 5:
++                        raise OutcomeUnknown
++                    try:                # ask the session how much arrived, then carry on from there
++                        resp = await client.put(session, headers={"Content-Range": f"bytes */{size}"})
++                    except httpx.TransportError:
++                        continue
++                    if resp.status_code >= 500:
++                        continue
++                if resp.status_code == 308:
++                    got = resp.headers.get("range")
++                    sent = int(got.rsplit("-", 1)[1]) + 1 if got else 0
++                    continue
++                if resp.status_code >= 400:
++                    return refusal(resp)
++                video_id = resp.json()["id"]
++                return Result("published", external_id=video_id, url=f"https://youtu.be/{video_id}")
++
++    async def poll(self, job: Job) -> Result:
++        raise NotImplementedError("YouTube uploads finish in one go")

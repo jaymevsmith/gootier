@@ -1,0 +1,133 @@
+diff --git a/tests/test_public_pages.py b/tests/test_public_pages.py
+new file mode 100644
+index 0000000..99b60fb
+--- /dev/null
++++ b/tests/test_public_pages.py
+@@ -0,0 +1,127 @@
++"""What app reviewers and signed-out customers see, and leaving Gootier for good."""
++import re
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy.orm import sessionmaker
++
++import auth
++from database import get_db
++from models import ActionLog, MediaJob, SocialConnection, SocialPost, User
++
++
++@pytest.fixture
++def site(test_engine):
++    import main
++
++    def override():
++        session = sessionmaker(bind=test_engine)()
++        try:
++            yield session
++        finally:
++            session.close()
++
++    main.app.dependency_overrides[get_db] = override
++    try:
++        yield TestClient(main.app, follow_redirects=False)      # no `with`: do not start the scheduler
++    finally:
++        main.app.dependency_overrides.clear()
++
++
++def person(db, name, **kw):
++    row = User(username=name, email=f"{name}@example.com", hashed_password=auth.hash_password("Passw0rd!x"),
++               is_active=True, is_verified=True, **kw)
++    db.add(row)
++    db.commit()
++    return row
++
++
++def sign_in(site, user):
++    site.cookies.set(auth.COOKIE_NAME, auth.create_access_token(user.id))
++
++
++def test_homepage_is_public_and_links_the_policies(site):
++    r = site.get("/")
++    assert r.status_code == 200
++    for wanted in ("Facebook", "Instagram", "LinkedIn", "YouTube", "TikTok", 'href="/privacy"', 'href="/terms"', "Biztek.io"):
++        assert wanted in r.text
++
++
++def test_homepage_sends_signed_in_people_to_the_dashboard(site, db):
++    sign_in(site, person(db, "ann"))
++    assert site.get("/").headers["location"] == "/dashboard"
++
++
++@pytest.mark.parametrize("path", ["/", "/privacy", "/terms", "/data-deletion"])
++def test_public_pages_do_not_name_x_or_an_ai_vendor(site, path):
++    text = re.sub(r"<[^>]+>", " ", site.get(path).text)
++    assert not re.search(r"Instagram, X|Twitter|Claude|Anthropic", text)
++
++
++def test_privacy_carries_the_statements_google_requires(site):
++    text = site.get("/privacy").text
++    for wanted in ("YouTube API Services", "https://www.youtube.com/t/terms", "http://www.google.com/policies/privacy",
++                   "https://security.google.com/settings/security/permissions", "Limited Use", "/data-deletion"):
++        assert wanted in text
++
++
++def test_sign_in_returns_to_the_page_they_wanted(site, db):
++    person(db, "ann")
++    assert site.get("/connections?connect=tiktok").headers["location"] == "/login"
++    page = site.get("/login")
++    assert "https://backoffice.biztek.io/services/gootier" in page.text
++    token = re.search(r'name="csrf_token" value="([^"]+)"', page.text).group(1)
++    r = site.post("/login", data={"username": "ann", "password": "Passw0rd!x", "csrf_token": token})
++    assert r.headers["location"] == "/connections?connect=tiktok"
++
++
++@pytest.mark.parametrize("evil", ["https%3A%2F%2Fevil.example", "%2F%2Fevil.example", "%2F%5Cevil.example"])
++def test_next_page_never_leaves_the_site(evil):
++    from starlette.requests import Request
++    from services.next_page import signed_in_redirect
++    request = Request({"type": "http", "headers": [(b"cookie", f"gootier_next={evil}".encode())]})
++    assert signed_in_redirect(request).headers["location"] == "/dashboard"
++
++
++def fill(db, owner):
++    """Commit row by row: saving a token opens a second session, which rolls back this shared test connection."""
++    job = MediaJob(user_id=owner.id, kind="image", model_key="m", model_endpoint="e", prompt="p")
++    for row in (job, SocialConnection(user_id=owner.id, platform="linkedin", account_name="A", access_token="t"),
++                ActionLog(user_id=owner.id, user_name=owner.username, action="LOGIN", detail="a note")):
++        db.add(row)
++        db.commit()
++    db.add(SocialPost(user_id=owner.id, content="hi", connection_ids="1", image_job_id=job.id))
++    db.commit()
++
++
++def delete(site, confirm):
++    token = re.search(r'name="csrf_token" value="([^"]+)"', site.get("/profile").text).group(1)
++    return site.post("/profile/delete", data={"confirm": confirm, "csrf_token": token})
++
++
++def test_deleting_an_account_removes_only_that_customer(site, db):
++    ann, bob = person(db, "ann"), person(db, "bob")
++    fill(db, ann)
++    fill(db, bob)
++    sign_in(site, ann)
++    assert delete(site, "delete").headers["location"] == "/profile"
++    assert db.query(User).count() == 2
++    assert delete(site, "DELETE").headers["location"] == "/"
++    db.expire_all()
++    assert [u.username for u in db.query(User)] == ["bob"]
++    for model in (SocialPost, SocialConnection, MediaJob):
++        assert [r.user_id for r in db.query(model)] == [bob.id]
++    kept = db.query(ActionLog).filter(ActionLog.user_id.is_(None), ActionLog.action == "LOGIN").one()
++    assert (kept.detail, kept.user_name) == (None, None)
++
++
++def test_an_administrator_cannot_be_deleted_here(site, db):
++    boss = person(db, "boss", role="admin")
++    sign_in(site, boss)
++    delete(site, "DELETE")
++    assert db.query(User).count() == 1
++
++
++def test_deletion_needs_the_form_token(site, db):
++    sign_in(site, person(db, "ann"))
++    assert site.post("/profile/delete", data={"confirm": "DELETE"}).status_code == 403
