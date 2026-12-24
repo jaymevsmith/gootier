@@ -259,3 +259,18 @@ def test_deletion_clears_the_old_credit_ledger_left_in_production(site, db, test
     db.expire_all()
     assert [u.username for u in db.query(User)] == ["bob"]
     assert db.execute(text("SELECT user_id, media_job_id FROM credit_ledger")).all() == [(bob_id, bob_job)]
+
+
+def test_the_homepage_promises_only_what_works_at_launch(site):
+    text = site.get("/").text
+    assert text.count("Coming soon.</strong>") == 4            # everything but LinkedIn
+    for unbuilt in ("Upload it", "link to the live post", "visibility and audience", "everywhere you are"):
+        assert unbuilt not in text
+
+
+def test_legal_pages_drop_what_is_not_built_and_say_what_stays_with_the_media_provider(site, db):
+    privacy = site.get("/privacy").text
+    assert "push notification" not in privacy and "18 months" not in privacy
+    sign_in(site, person(db, "ann"))
+    for path in ("/privacy", "/data-deletion", "/profile"):
+        assert "may remain on that provider's servers" in " ".join(site.get(path).text.split()), path
