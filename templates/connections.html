@@ -83,7 +83,11 @@
         <td>{{ c.account_name }}
           {% if c.status == 'needs_reconnect' %}
           <div class="mt-1"><span class="hl hl-warning">Reconnect needed</span></div>
-          <div class="mt-1">{{ c.status_reason or 'Connect this account again so posts can go out.' }}</div>
+          {# status_reason is a code, never something to print #}
+          <div class="mt-1" style="font-size:1rem; line-height:1.5;">
+            {% if c.status_reason == 'expired' %}Your sign-in for this account has ended. Choose &ldquo;Sign in with {{ meta.label }}&rdquo; above to connect it again, so your posts can go out.
+            {% else %}This account needs signing in again. Choose &ldquo;Sign in with {{ meta.label }}&rdquo; above, so your posts can go out.{% endif %}
+          </div>
           {% endif %}
         </td>
         <td class="small-meta font-monospace">{{ c.page_id or '—' }}</td>

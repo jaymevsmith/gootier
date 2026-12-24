@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import threading
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -330,11 +331,23 @@ def test_a_new_refresh_token_that_cannot_be_saved_is_logged_without_tokens(db, m
 def test_a_connection_that_needs_signing_in_again_says_so(test_engine, db):
     user = person(db)
     db.add(SocialConnection(user_id=user.id, platform="linkedin", account_name="Ann", access_token="x",
-                            is_active=True, status="needs_reconnect", status_reason="Sign in to LinkedIn again."))
+                            is_active=True, status="needs_reconnect", status_reason="expired"))
     db.add(SocialConnection(user_id=user.id, platform="youtube", account_name="Chan", access_token="x",
                             is_active=True, status="active"))
     db.commit()
     with browser(test_engine, user) as site:
         page = site.get("/connections").text
     assert page.count("Reconnect needed") == 1
-    assert "Sign in to LinkedIn again." in page
+    assert "Your sign-in for this account has ended." in page
+    assert "Sign in with LinkedIn" in page.split("Reconnect needed")[1]
+    assert not re.search(r">\s*expired\s*<", page)
+
+
+@pytest.mark.parametrize("code", ["token_zz9_revoked", None])
+def test_an_unknown_reason_is_never_shown_as_it_is_stored(test_engine, db, code):
+    user = person(db)
+    make(db, user, "tiktok", status="needs_reconnect", status_reason=code)
+    with browser(test_engine, user) as site:
+        page = site.get("/connections").text
+    assert "This account needs signing in again." in page
+    assert "token_zz9_revoked" not in page
