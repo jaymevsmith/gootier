@@ -902,7 +902,11 @@ body[data-theme="light"] .g-more-tile-danger i { color: #dc2626; }
   transition: background .15s ease, color .15s ease;
 }
 .tj-toast-close:hover { background: #f1f3f9; color: var(--g-text); }
-.tj-toast-body { line-height: 1.4; }
+.tj-toast-body { line-height: 1.5; font-size: 16px; }
+@media (max-width: 1024px) {
+  /* Above the bottom tab bar, which a toast that stays would otherwise cover. */
+  #tj-toast-container { bottom: calc(60px + env(safe-area-inset-bottom, 0px) + .5rem); left: 1rem; margin-left: auto; }
+}
 .tj-toast-success { border-left-color: var(--g-success); }
 .tj-toast-error   { border-left-color: var(--g-danger); }
 .tj-toast-warning { border-left-color: var(--g-warning); }

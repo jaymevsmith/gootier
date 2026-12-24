@@ -1,0 +1,378 @@
+diff --git a/app/billing/gootier_client.py b/app/billing/gootier_client.py
+index 131e967..43d0213 100644
+--- a/app/billing/gootier_client.py
++++ b/app/billing/gootier_client.py
+@@ -24,7 +24,10 @@ class GootierError(Exception):
+         self.detail = detail
+ 
+     def detail_dict(self) -> dict:
+-        return self.detail if isinstance(self.detail, dict) else {}
++        """The refusal's fields. Gootier's framework puts them under "detail"."""
++        detail = self.detail if isinstance(self.detail, dict) else {}
++        inner = detail.get("detail")
++        return inner if isinstance(inner, dict) else detail
+ 
+ 
+ class GootierClient(Protocol):
+@@ -36,13 +39,19 @@ class GootierClient(Protocol):
+                       content: str, connection_ids: list[int],
+                       image_url: str | None = None, video_url: str | None = None,
+                       link_url: str | None = None,
+-                      scheduled_at: str | None = None) -> dict: ...
++                      scheduled_at: str | None = None, options: dict | None = None) -> dict: ...
+     def schedule_email_blast(self, *, jhome_sub: str | None, email: str, email_verified: bool,
+                              subject: str, body_html: str, recipients: list[str],
+                              scheduled_at: str | None = None) -> dict: ...
+     def draft_campaign(self, *, jhome_sub: str | None, email: str, email_verified: bool,
+                        plan: str, schedule: str = "", count: int = 5,
+                        channels: list[str] | None = None) -> dict: ...
++    def connect_link(self, *, jhome_sub: str | None, email: str, email_verified: bool, platform: str) -> dict: ...
++    def upload_link(self, *, jhome_sub: str | None, email: str, email_verified: bool) -> dict: ...
++    def list_media(self, *, jhome_sub: str | None, email: str, email_verified: bool) -> dict: ...
++    def get_post(self, *, jhome_sub: str | None, email: str, email_verified: bool, post_id: int) -> dict: ...
++    def list_posts(self, *, jhome_sub: str | None, email: str, email_verified: bool) -> dict: ...
++    def cancel_post(self, *, jhome_sub: str | None, email: str, email_verified: bool, post_id: int) -> dict: ...
+ 
+ 
+ class HTTPGootierClient:
+@@ -98,12 +107,12 @@ class HTTPGootierClient:
+                            "email_verified": email_verified})
+ 
+     def schedule_post(self, *, jhome_sub, email, email_verified, content, connection_ids,
+-                      image_url=None, video_url=None, link_url=None, scheduled_at=None) -> dict:
++                      image_url=None, video_url=None, link_url=None, scheduled_at=None, options=None) -> dict:
+         return self._post("/internal/mcp/schedule-post", {
+             "jhome_sub": jhome_sub, "email": email, "email_verified": email_verified,
+             "content": content, "connection_ids": connection_ids,
+             "image_url": image_url, "video_url": video_url, "link_url": link_url,
+-            "scheduled_at": scheduled_at})
++            "scheduled_at": scheduled_at, "options": options or {}})
+ 
+     def schedule_email_blast(self, *, jhome_sub, email, email_verified, subject, body_html,
+                              recipients, scheduled_at=None) -> dict:
+@@ -119,6 +128,30 @@ class HTTPGootierClient:
+             "plan": plan, "schedule": schedule, "count": count,
+             "channels": channels or ["social_post", "email_blast"]})
+ 
++    def connect_link(self, *, jhome_sub, email, email_verified, platform) -> dict:
++        return self._post("/internal/mcp/connect-link", {
++            "jhome_sub": jhome_sub, "email": email, "email_verified": email_verified, "platform": platform})
++
++    def upload_link(self, *, jhome_sub, email, email_verified) -> dict:
++        return self._post("/internal/mcp/upload-link", {
++            "jhome_sub": jhome_sub, "email": email, "email_verified": email_verified})
++
++    def list_media(self, *, jhome_sub, email, email_verified) -> dict:
++        return self._post("/internal/mcp/media", {
++            "jhome_sub": jhome_sub, "email": email, "email_verified": email_verified})
++
++    def get_post(self, *, jhome_sub, email, email_verified, post_id) -> dict:
++        return self._post("/internal/mcp/post", {
++            "jhome_sub": jhome_sub, "email": email, "email_verified": email_verified, "post_id": post_id})
++
++    def list_posts(self, *, jhome_sub, email, email_verified) -> dict:
++        return self._post("/internal/mcp/posts", {
++            "jhome_sub": jhome_sub, "email": email, "email_verified": email_verified})
++
++    def cancel_post(self, *, jhome_sub, email, email_verified, post_id) -> dict:
++        return self._post("/internal/mcp/cancel-post", {
++            "jhome_sub": jhome_sub, "email": email, "email_verified": email_verified, "post_id": post_id})
++
+ 
+ class FakeGootierClient:
+     """Deterministic, no network, and DISCRIMINATING -- different content
+@@ -134,8 +167,9 @@ class FakeGootierClient:
+         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:8]
+ 
+     def schedule_post(self, *, jhome_sub, email, email_verified, content, connection_ids,
+-                      image_url=None, video_url=None, link_url=None, scheduled_at=None) -> dict:
+-        return {"id": int(self._digest(content), 16) % 100000, "status": "published"}
++                      image_url=None, video_url=None, link_url=None, scheduled_at=None, options=None) -> dict:
++        return {**self._post_body(int(self._digest(content), 16) % 100000, "queued", "Scheduled"),
++                "status": "pending" if scheduled_at else "publishing"}
+ 
+     def schedule_email_blast(self, *, jhome_sub, email, email_verified, subject, body_html,
+                              recipients, scheduled_at=None) -> dict:
+@@ -146,6 +180,31 @@ class FakeGootierClient:
+         return {"items": [{"kind": "social_post", "content": f"Fake draft for: {plan[:40]}",
+                           "scheduled_at": None} for _ in range(count)]}
+ 
++    @staticmethod
++    def _post_body(post_id: int, status: str, label: str) -> dict:
++        return {"id": post_id, "status": status, "text": "Fake post", "scheduled_at": None, "channels": [
++            {"platform": "facebook", "account": "Fake Page", "status": status, "label": label,
++             "message": None, "url": None, "approve_url": None}]}
++
++    def connect_link(self, *, jhome_sub, email, email_verified, platform) -> dict:
++        return {"url": f"https://gootier.fake.test/connections?connect={platform}"}
++
++    def upload_link(self, *, jhome_sub, email, email_verified) -> dict:
++        return {"url": "https://gootier.fake.test/u/abc", "minutes": 30}
++
++    def list_media(self, *, jhome_sub, email, email_verified) -> dict:
++        return {"files": [{"kind": "image", "name": "logo.jpg", "seconds": None,
++                           "url": "https://gootier.fake.test/media/x.jpg"}]}
++
++    def get_post(self, *, jhome_sub, email, email_verified, post_id) -> dict:
++        return self._post_body(post_id, "published", "Published")
++
++    def list_posts(self, *, jhome_sub, email, email_verified) -> dict:
++        return {"posts": [self._post_body(1, "published", "Published")]}
++
++    def cancel_post(self, *, jhome_sub, email, email_verified, post_id) -> dict:
++        return self._post_body(post_id, "cancelled", "Cancelled")
++
+ 
+ _fake_client = FakeGootierClient()
+ _http_client: HTTPGootierClient | None = None
+diff --git a/app/mcp_app/server.py b/app/mcp_app/server.py
+index affb2a7..759166e 100644
+--- a/app/mcp_app/server.py
++++ b/app/mcp_app/server.py
+@@ -1,4 +1,4 @@
+-"""Builds a fresh MCPServer per app instance and registers the 4 tools.
++"""Builds a fresh MCPServer per app instance and registers the 10 tools.
+ 
+ A fresh server per app, never a module singleton: StreamableHTTPSessionManager.run()
+ can only be entered once per instance, matching Jhome-MCP-Server's own
+@@ -66,12 +66,21 @@ def register_tools(server: MCPServer) -> None:
+     @server.tool()
+     def gootier_schedule_post(content: str, connection_ids: str, image_url: str = "",
+                               video_url: str = "", link_url: str = "",
+-                              scheduled_at: str = "") -> str:
++                              scheduled_at: str = "", youtube_title: str = "",
++                              youtube_privacy: str = "",
++                              youtube_made_for_kids: str = "") -> str:
+         """Schedule (or publish immediately) a social post.
+ 
+         `connection_ids` is a comma-separated list of ids from
+-        gootier_list_social_connections. Leave `scheduled_at` empty to
+-        publish right away.
++        gootier_list_social_connections. `image_url` and `video_url` take a
++        link from gootier_list_media or any public https link. `scheduled_at`
++        is an ISO 8601 time with its time zone, like
++        2027-01-01T09:00:00-05:00; leave it empty to publish right away.
++        YouTube needs a video, `youtube_title`, `youtube_privacy` (public,
++        unlisted or private) and `youtube_made_for_kids` (yes or no): ask the
++        customer, do not choose for them. TikTok answers with a page where
++        the customer approves the post; give them that link. Confirm the text
++        and channels with the customer before publishing.
+         """
+         from app.mcp_app import tools_gootier
+         ids = [int(x.strip()) for x in connection_ids.split(",") if x.strip()]
+@@ -79,7 +88,58 @@ def register_tools(server: MCPServer) -> None:
+             return tools_gootier.schedule_post(
+                 current_customer(session), content, ids,
+                 image_url or None, video_url or None, link_url or None,
+-                scheduled_at or None)
++                scheduled_at or None, youtube_title=youtube_title,
++                youtube_privacy=youtube_privacy, youtube_made_for_kids=youtube_made_for_kids)
++
++    @server.tool()
++    def gootier_connect_channel(platform: str) -> str:
++        """Get a link where the customer connects a social account to their
++        Gootier account. `platform` is facebook, instagram, linkedin, youtube
++        or tiktok. Only the customer can finish it, in their browser. Free."""
++        from app.mcp_app import tools_gootier
++        with open_session() as session:
++            return tools_gootier.connect_channel(current_customer(session), platform)
++
++    @server.tool()
++    def gootier_upload_link() -> str:
++        """Get a link where the customer uploads one picture or video for a
++        Gootier post, when the file has no public https link. Free."""
++        from app.mcp_app import tools_gootier
++        with open_session() as session:
++            return tools_gootier.upload_link(current_customer(session))
++
++    @server.tool()
++    def gootier_list_media() -> str:
++        """List the newest pictures and videos in the customer's Gootier
++        account, with the link to use in gootier_schedule_post. Free."""
++        from app.mcp_app import tools_gootier
++        with open_session() as session:
++            return tools_gootier.list_media(current_customer(session))
++
++    @server.tool()
++    def gootier_get_post(post_id: int) -> str:
++        """See what happened to one Gootier post on each channel: scheduled,
++        published with its link, waiting for the customer, or not published
++        and why. Free."""
++        from app.mcp_app import tools_gootier
++        with open_session() as session:
++            return tools_gootier.get_post(current_customer(session), post_id)
++
++    @server.tool()
++    def gootier_list_posts() -> str:
++        """List the customer's 20 newest Gootier posts and their state on each
++        channel. Free."""
++        from app.mcp_app import tools_gootier
++        with open_session() as session:
++            return tools_gootier.list_posts(current_customer(session))
++
++    @server.tool()
++    def gootier_cancel_post(post_id: int) -> str:
++        """Cancel a scheduled Gootier post on every channel it has not gone
++        out to yet. Confirm with the customer first. Free."""
++        from app.mcp_app import tools_gootier
++        with open_session() as session:
++            return tools_gootier.cancel_post(current_customer(session), post_id)
+ 
+     @server.tool()
+     def gootier_schedule_email_blast(subject: str, body_html: str, recipients: str,
+diff --git a/app/mcp_app/tools_gootier.py b/app/mcp_app/tools_gootier.py
+index 8c8c1dd..c3b65d6 100644
+--- a/app/mcp_app/tools_gootier.py
++++ b/app/mcp_app/tools_gootier.py
+@@ -17,6 +17,9 @@ from app.models import Customer
+ 
+ logger = logging.getLogger("gootier_mcp")
+ 
++PLATFORMS = ("facebook", "instagram", "linkedin", "youtube", "tiktok")
++YOUTUBE_PRIVACY = ("public", "unlisted", "private")
++
+ # One sentence per structured error code, not one generic catch-all --
+ # matching tools_media.py's principle of never relaying the backend's own
+ # internal error text to a customer.
+@@ -83,6 +86,97 @@ def _render_refusal(exc: GootierError) -> str:
+     return _FALLBACK
+ 
+ 
++def _link(url) -> str:
++    return f": {url}" if isinstance(url, str) and url.startswith("https://") else ""
++
++
++def _channel_lines(post: dict) -> list[str]:
++    """One line per channel. Older Gootier builds send no `channels`."""
++    lines = []
++    for c in post.get("channels") or []:
++        line = f"- {c['platform']} ({c['account']}): {c['label']}"
++        if c.get("approve_url"):
++            line += (". TikTok needs the customer to choose who can see it. "
++                     f"Ask them to open this page{_link(c['approve_url'])}")
++        elif c.get("message"):
++            line += f". {c['message']}"
++        elif c.get("url"):
++            line += _link(c["url"])
++        lines.append(line)
++    return lines
++
++
++def _post_text(post: dict) -> str:
++    when = f", planned for {post['scheduled_at']}" if post.get("scheduled_at") else ""
++    return "\n".join([f"Post {post['id']}{when}: {post['text'][:80]}", *_channel_lines(post)])
++
++
++def _youtube(title: str, privacy: str, kids: str) -> tuple[dict, str | None]:
++    """(options, problem). Gootier says what is missing when a channel is YouTube."""
++    title, privacy, kids = (str(v or "").strip() for v in (title, privacy, kids))
++    if not (title or privacy or kids):
++        return {}, None
++    if privacy and privacy.lower() not in YOUTUBE_PRIVACY:
++        return {}, "youtube_privacy must be public, unlisted or private."
++    if kids and kids.lower() not in ("yes", "no"):
++        return {}, "youtube_made_for_kids must be yes or no."
++    options = {"title": title, "privacy": privacy.lower()}
++    if kids:
++        options["made_for_kids"] = kids.lower() == "yes"
++    return {"youtube": options}, None
++
++
++def _ask(customer: Customer, method: str, build, gootier: GootierClient | None, **args) -> str:
++    client = gootier or get_gootier_client()
++    try:
++        result = getattr(client, method)(jhome_sub=customer.jhome_sub, email=customer.email,
++                                         email_verified=customer.email_verified, **args)
++    except GootierError as exc:
++        return _render_refusal(exc)
++    return build(result)
++
++
++def connect_channel(customer: Customer, platform: str, gootier: GootierClient | None = None) -> str:
++    platform = platform.strip().lower()
++    if platform not in PLATFORMS:
++        return f"platform must be one of {', '.join(PLATFORMS)}."
++    return _ask(customer, "connect_link", lambda r: (
++        f"Ask the customer to open this page and choose Connect{_link(r['url'])}. They sign in on the "
++        "platform's own page. Then use gootier_list_social_connections to check."), gootier, platform=platform)
++
++
++def upload_link(customer: Customer, gootier: GootierClient | None = None) -> str:
++    return _ask(customer, "upload_link", lambda r: (
++        f"Ask the customer to open this page and add one picture or video{_link(r['url'])}. It works once, "
++        f"for {r['minutes']} minutes. Then use gootier_list_media for the link to put in a post."), gootier)
++
++
++def list_media(customer: Customer, gootier: GootierClient | None = None) -> str:
++    def build(result: dict) -> str:
++        if not result["files"]:
++            return "There are no pictures or videos yet. Use gootier_upload_link to add one."
++        lines = ["Newest first:"]
++        for f in result["files"]:
++            seconds = f" ({round(f['seconds'])} seconds)" if f.get("seconds") else ""
++            lines.append(f"- {f['kind']} {f['name'] or 'untitled'}{seconds}{_link(f['url'])}")
++        return "\n".join([*lines, "Use a link as image_url or video_url with gootier_schedule_post."])
++    return _ask(customer, "list_media", build, gootier)
++
++
++def get_post(customer: Customer, post_id: int, gootier: GootierClient | None = None) -> str:
++    return _ask(customer, "get_post", _post_text, gootier, post_id=post_id)
++
++
++def list_posts(customer: Customer, gootier: GootierClient | None = None) -> str:
++    return _ask(customer, "list_posts", lambda r: "\n".join(
++        ["Newest first:", *(_post_text(p) for p in r["posts"])]) if r["posts"] else "There are no posts yet.", gootier)
++
++
++def cancel_post(customer: Customer, post_id: int, gootier: GootierClient | None = None) -> str:
++    return _ask(customer, "cancel_post", lambda r: "Cancelled what had not gone out.\n" + _post_text(r),
++                gootier, post_id=post_id)
++
++
+ def draft_campaign(customer: Customer, plan: str, schedule: str, count: int,
+                    channels: list[str] | None, gootier: GootierClient | None = None) -> str:
+     client = gootier or get_gootier_client()
+@@ -112,26 +206,38 @@ def list_social_connections(customer: Customer, gootier: GootierClient | None =
+         return _render_refusal(exc)
+     connections = result.get("connections", [])
+     if not connections:
+-        return "No social channels are connected yet."
++        return ("No social channels are connected yet. Use gootier_connect_channel "
++                "for a link that connects one.")
+     lines = ["Connected channels:"]
+     for c in connections:
+-        lines.append(f"- id {c['id']}: {c['platform']} ({c['display_name']})")
++        line = f"- id {c['id']}: {c['platform']} ({c['display_name']})"
++        if c.get("status", "active") != "active":
++            line += f". Needs to be connected again{_link(c.get('reconnect_url'))}"
++        lines.append(line)
+     return "\n".join(lines)
+ 
+ 
+ def schedule_post(customer: Customer, content: str, connection_ids: list[int],
+                   image_url: str | None = None, video_url: str | None = None,
+                   link_url: str | None = None, scheduled_at: str | None = None,
+-                  gootier: GootierClient | None = None) -> str:
++                  gootier: GootierClient | None = None, *, youtube_title: str = "",
++                  youtube_privacy: str = "", youtube_made_for_kids: str = "") -> str:
++    options, problem = _youtube(youtube_title, youtube_privacy, youtube_made_for_kids)
++    if problem:
++        return problem
+     client = gootier or get_gootier_client()
+     try:
+         result = client.schedule_post(
+             jhome_sub=customer.jhome_sub, email=customer.email, email_verified=customer.email_verified,
+             content=content, connection_ids=connection_ids, image_url=image_url,
+-            video_url=video_url, link_url=link_url, scheduled_at=scheduled_at)
++            video_url=video_url, link_url=link_url, scheduled_at=scheduled_at, options=options)
+     except GootierError as exc:
+         return _render_refusal(exc)
+-    return f"Post {result['id']} is {result['status']}."
++    if result["status"] == "publishing":
++        head = f"Post {result['id']} is going out now. Use gootier_get_post in a minute to see how it went."
++    else:
++        head = f"Post {result['id']} is {result['status']}."
++    return "\n".join([head, *_channel_lines(result)])
+ 
+ 
+ def schedule_email_blast(customer: Customer, subject: str, body_html: str,

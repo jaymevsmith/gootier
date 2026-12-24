@@ -1,0 +1,138 @@
+diff --git a/tests/test_connect_repair.py b/tests/test_connect_repair.py
+new file mode 100644
+index 0000000..748b29c
+--- /dev/null
++++ b/tests/test_connect_repair.py
+@@ -0,0 +1,132 @@
++"""The way back from a social platform: it must land signed in, and never on JSON."""
++import json
++import time
++from datetime import datetime
++from urllib.parse import parse_qs, unquote, urlsplit
++
++import httpx
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from sqlalchemy.orm import sessionmaker
++
++import auth
++from database import get_db
++from models import SocialConnection, User
++from routes import oauth_routes
++
++RealClient = httpx.AsyncClient
++
++
++@pytest.fixture
++def web(test_engine, db):
++    owner = User(username="ann", email="ann@example.com", hashed_password="x", is_active=True, is_verified=True)
++    db.add(owner)
++    db.commit()
++
++    def override():
++        session = sessionmaker(bind=test_engine)()
++        try:
++            yield session
++        finally:
++            session.close()
++
++    app = FastAPI()
++    app.include_router(oauth_routes.router)
++    app.dependency_overrides[get_db] = override
++    with TestClient(app, follow_redirects=False) as c:
++        c.cookies.set(auth.COOKIE_NAME, auth.create_access_token(owner.id))
++        c.owner_id = owner.id
++        yield c
++
++
++@pytest.fixture
++def provider(monkeypatch):
++    """provider(handler) answers every outbound call the callbacks make."""
++    def install(handler):
++        monkeypatch.setattr(oauth_routes.httpx, "AsyncClient",
++                            lambda **kw: RealClient(transport=httpx.MockTransport(handler)))
++    return install
++
++
++def said(resp):
++    return json.loads(unquote(resp.cookies["_tj_flash"]))["msg"]
++
++
++# ---- state
++
++def test_state_is_bound_to_the_user_and_expires(monkeypatch):
++    state = oauth_routes._sign_state(7)
++    assert oauth_routes._state_ok(state, 7)
++    assert not oauth_routes._state_ok(state, 8)
++    assert not oauth_routes._state_ok(state[:-1] + ("0" if state[-1] != "0" else "1"), 7)
++    now = time.time()
++    monkeypatch.setattr(oauth_routes.time, "time", lambda: now + 901)
++    assert not oauth_routes._state_ok(state, 7)
++
++
++@pytest.mark.parametrize("bad", ["", ":", "::::", "1:x:y:z:é", "a" * 5000])
++def test_nonsense_state_is_refused_without_an_error(bad):
++    assert not oauth_routes._state_ok(bad, 1)
++
++
++# ---- every wrong turn is a sentence
++
++PLATFORMS = ["facebook", "linkedin", "youtube", "tiktok"]
++
++
++@pytest.mark.parametrize("platform", PLATFORMS)
++def test_cancelling_returns_to_connections(web, platform):
++    r = web.get(f"/oauth/{platform}/callback?error=access_denied")
++    assert (r.status_code, r.headers["location"]) == (303, f"/connections?connect={platform}")
++    assert "cancelled" in said(r)
++
++
++@pytest.mark.parametrize("platform", PLATFORMS)
++def test_a_stale_or_forged_link_says_expired(web, platform):
++    assert "expired" in said(web.get(f"/oauth/{platform}/callback?code=x&state=1:2:3:4"))
++
++
++@pytest.mark.parametrize("platform", PLATFORMS)
++def test_signed_out_goes_to_sign_in(web, platform):
++    web.cookies.clear()
++    r = web.get(f"/oauth/{platform}/callback?code=x&state=y")
++    assert (r.status_code, r.headers["location"]) == (303, "/login")
++
++
++@pytest.mark.parametrize("platform", PLATFORMS)
++def test_an_unconfigured_platform_is_a_sentence(web, platform):
++    assert "not open" in said(web.get(f"/oauth/{platform}/start"))
++
++
++@pytest.mark.parametrize("platform", PLATFORMS)
++def test_provider_failure_never_shows_provider_text(web, provider, platform):
++    provider(lambda request: httpx.Response(400, json={"error": "SECRET-DETAIL"}))
++    r = web.get(f"/oauth/{platform}/callback", params={"code": "x", "state": oauth_routes._sign_state(web.owner_id)})
++    assert r.headers["location"] == f"/connections?connect={platform}"
++    assert "SECRET-DETAIL" not in unquote(r.cookies["_tj_flash"])
++
++
++# ---- YouTube
++
++def _google(items):
++    def answer(request):
++        if "token" in request.url.path:
++            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600})
++        return httpx.Response(200, json={"items": items})
++    return answer
++
++
++def test_youtube_connect_is_saved(web, provider, db):
++    provider(_google([{"id": "UC1", "snippet": {"title": "Ann's channel"}}]))
++    r = web.get("/oauth/youtube/callback", params={"code": "x", "state": oauth_routes._sign_state(web.owner_id)})
++    assert r.headers["location"] == "/connections"
++    conn = db.query(SocialConnection).one()
++    assert (conn.page_id, conn.refresh_token) == ("UC1", "rt")
++    assert conn.expires_at > datetime.utcnow()
++
++
++def test_youtube_without_a_channel_explains(web, provider):
++    provider(_google([]))
++    r = web.get("/oauth/youtube/callback", params={"code": "x", "state": oauth_routes._sign_state(web.owner_id)})
++    assert "no YouTube channel" in said(r)

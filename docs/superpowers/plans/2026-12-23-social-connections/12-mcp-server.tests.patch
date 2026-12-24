@@ -1,0 +1,120 @@
+diff --git a/tests/test_backoffice_registration.py b/tests/test_backoffice_registration.py
+index 9fc1272..ac14429 100644
+--- a/tests/test_backoffice_registration.py
++++ b/tests/test_backoffice_registration.py
+@@ -237,7 +237,10 @@ WALLET_TOOLS = {"wallet_activity", "list_token_packs", "buy_tokens", "list_bills
+ CLOUD_STORAGE_TOOLS = {"cloud_storage_usage", "list_cloud_files", "search_cloud_files",
+                        "get_cloud_file", "cloud_file_download_link", "share_cloud_file"}
+ GOOTIER_TOOLS = {"gootier_list_social_connections", "gootier_draft_campaign",
+-                 "gootier_schedule_post", "gootier_schedule_email_blast"}
++                 "gootier_schedule_post", "gootier_schedule_email_blast",
++                 "gootier_connect_channel", "gootier_upload_link",
++                 "gootier_list_media", "gootier_get_post", "gootier_list_posts",
++                 "gootier_cancel_post"}
+ 
+ # Added by the Website Builder work (feat/studio-mcp-tools, 2026-12-03). Only
+ # with ENABLE_STUDIO_TOOLS on; tests/test_studio_wiring.py pins them.
+diff --git a/tests/test_gootier_wiring.py b/tests/test_gootier_wiring.py
+index 8bd8cad..beeef81 100644
+--- a/tests/test_gootier_wiring.py
++++ b/tests/test_gootier_wiring.py
+@@ -7,7 +7,9 @@ from app.mcp_app import tool_access
+ from app.mcp_app.server import build_mcp_server
+ 
+ NAMES = {"gootier_list_social_connections", "gootier_draft_campaign",
+-         "gootier_schedule_post", "gootier_schedule_email_blast"}
++         "gootier_schedule_post", "gootier_schedule_email_blast",
++         "gootier_connect_channel", "gootier_upload_link", "gootier_list_media",
++         "gootier_get_post", "gootier_list_posts", "gootier_cancel_post"}
+ VENDORS = ("claude", "anthropic", "sonnet", "haiku", "opus", "gpt-", "openai")
+ 
+ 
+@@ -39,7 +41,7 @@ def test_descriptions_follow_the_house_rules(monkeypatch):
+         assert "biztek" not in text, name
+     for name in ("gootier_draft_campaign", "gootier_schedule_email_blast"):
+         assert "tokens from your wallet" in " ".join(tools[name].description.split())
+-    for name in ("gootier_list_social_connections", "gootier_schedule_post"):
++    for name in NAMES - {"gootier_draft_campaign", "gootier_schedule_email_blast"}:
+         assert "free" in tools[name].description.lower()
+ 
+ 
+diff --git a/tests/test_tools_gootier.py b/tests/test_tools_gootier.py
+index b532a58..cdd0dcd 100644
+--- a/tests/test_tools_gootier.py
++++ b/tests/test_tools_gootier.py
+@@ -157,7 +157,7 @@ def test_a_draft_connect_failure_is_just_unavailable(customer, g):
+ 
+ def test_post_now_and_later(customer, g):
+     out = tools_gootier.schedule_post(customer, "Fresh bread today", "1", gootier=g)
+-    assert out.startswith("Post ") and "published" in out
++    assert out.startswith("Post ") and "going out now" in out
+     out = tools_gootier.schedule_post(customer, "Tomorrow", "1",
+                                       scheduled_at="2027-01-01T09:00:00Z", gootier=g)
+     assert "scheduled for 2027-01-01T09:00:00Z" in out
+@@ -296,3 +296,66 @@ def test_descriptions_tell_to_check_before_retrying_a_timeout():
+     for name in ("gootier_schedule_post", "gootier_schedule_email_blast"):
+         block = src.split(f"def {name}(")[1].split("return call_account_tool")[0]
+         assert "times out, check Gootier before trying again" in block
++
++
++# --- connecting, media and results ------------------------------------------
++
++def test_connect_channel_gives_the_customer_a_link(customer, g):
++    out = tools_gootier.connect_channel(customer, " TikTok ", gootier=g)
++    assert "https://gootier.fake.test/connections?connect=tiktok" in out
++    assert "Continue from the Backoffice" in out
++    assert tools_gootier.connect_channel(customer, "myspace", gootier=g).startswith("platform must be one of")
++    assert len(g.calls) == 1
++
++
++def test_a_lapsed_channel_says_so_with_the_link(customer, g):
++    g._conns("owner@example.com")[0].update(
++        status="needs_reconnect", reconnect_url="https://gootier.fake.test/connections?connect=facebook")
++    out = tools_gootier.list_social_connections(customer, gootier=g)
++    assert "Needs to be connected again: https://gootier.fake.test/connections?connect=facebook" in out
++
++
++def test_media_by_upload_link(customer, g):
++    out = tools_gootier.upload_link(customer, gootier=g)
++    assert "https://gootier.fake.test/u/abc" in out and "30 minutes" in out
++    assert "gootier_upload_link" in tools_gootier.list_media(customer, gootier=g)
++    g.files = [{"kind": "video", "name": "clip.mp4", "seconds": 12.4, "url": "https://gootier.fake.test/media/x.mp4"}]
++    assert "- video clip.mp4 (12 seconds): https://gootier.fake.test/media/x.mp4" in tools_gootier.list_media(customer, gootier=g)
++
++
++def test_tiktok_answers_with_the_approval_page(customer, g):
++    ident = g.add_connection("owner@example.com", "tiktok", "Bakery")
++    out = tools_gootier.schedule_post(customer, "Hi", str(ident), scheduled_at="2027-01-01T09:00:00Z", gootier=g)
++    assert "is scheduled for" in out
++    assert "- tiktok (Bakery): Needs your approval" in out and "/posts/2/tiktok/3" in out
++
++
++def test_youtube_choices_are_passed_or_refused(customer, g):
++    def go(**kw):
++        return tools_gootier.schedule_post(customer, "Hi", "1", gootier=g, **kw)
++    assert go(youtube_title="T", youtube_privacy="friends") == "youtube_privacy must be public, unlisted or private."
++    assert go(youtube_title="T", youtube_made_for_kids="maybe") == "youtube_made_for_kids must be yes or no."
++    assert g.calls == []
++    go(youtube_title="T", youtube_privacy="Public", youtube_made_for_kids="No")
++    assert g.calls[-1][1]["options"] == {"youtube": {"title": "T", "privacy": "public", "made_for_kids": False}}
++    go(youtube_title="T", youtube_privacy="public")
++    assert "made_for_kids" not in g.calls[-1][1]["options"]["youtube"]       # unanswered stays unanswered
++
++
++def test_following_and_cancelling_a_post(customer, g):
++    assert tools_gootier.list_posts(customer, gootier=g) == "There are no posts yet."
++    now = tools_gootier.schedule_post(customer, "Hi there", "1", gootier=g)
++    assert "is going out now" in now and "gootier_get_post" in now
++    post = g.posts[2]["channels"][0]
++    post.update(status="failed", label="Not published", message="Instagram needs a picture or a video.")
++    assert "Not published. Instagram needs a picture or a video." in tools_gootier.get_post(customer, 2, gootier=g)
++    post.update(status="published", label="Published", message=None, url="https://www.facebook.com/1")
++    assert "Published: https://www.facebook.com/1" in tools_gootier.list_posts(customer, gootier=g)
++    assert tools_gootier.cancel_post(customer, 2, gootier=g).startswith("Cancelled what had not gone out.")
++    assert "no post with that number" in tools_gootier.get_post(customer, 99, gootier=g)
++    assert tools_gootier.get_post(customer, True, gootier=g).startswith("post_id must be")
++
++
++def test_an_answer_from_an_older_gootier_still_reads(customer, g, monkeypatch):
++    monkeypatch.setattr(g, "schedule_post", lambda *a, **kw: {"id": 5, "status": "published"})
++    assert tools_gootier.schedule_post(customer, "Hi", "1", gootier=g) == "Post 5: published."

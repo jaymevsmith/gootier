@@ -1,0 +1,169 @@
+diff --git a/routes/api_routes.py b/routes/api_routes.py
+index 5f40368..6eae782 100644
+--- a/routes/api_routes.py
++++ b/routes/api_routes.py
+@@ -21,6 +21,7 @@ from services.media import (
+     resolve_model, submit_job,
+ )
+ from services.social_publish import publish_to_connections
++from services.times import to_utc_naive
+ 
+ logger = logging.getLogger("gootier.api")
+ 
+@@ -226,6 +227,8 @@ async def disconnect(
+     if not conn:
+         raise HTTPException(status_code=404, detail="Connection not found")
+     conn.is_active = False
++    conn.access_token = ""      # NOT NULL column; the privacy page promises the token is gone
++    conn.refresh_token = None
+     db.commit()
+     log_action(db, user, "DELETE", "SocialConnection", str(conn.id))
+     return {"ok": True}
+@@ -237,6 +240,9 @@ async def create_post(
+     user: User = Depends(require_perm("marketing.social_post")),
+     db: Session = Depends(get_db),
+ ):
++    if not payload.connection_ids:
++        # Zero channels would pass the check below (0 == 0) and count as published.
++        raise HTTPException(status_code=400, detail="Choose at least one channel.")
+     owned = db.query(SocialConnection).filter(
+         SocialConnection.id.in_(payload.connection_ids),
+         SocialConnection.user_id == user.id,
+@@ -252,7 +258,7 @@ async def create_post(
+         video_url=payload.video_url,
+         link_url=payload.link_url,
+         connection_ids=",".join(str(c.id) for c in owned),
+-        scheduled_at=payload.scheduled_at,
++        scheduled_at=to_utc_naive(payload.scheduled_at),
+         status="pending",
+     )
+     db.add(post)
+@@ -292,12 +298,13 @@ async def reschedule_post(
+         raise HTTPException(status_code=404, detail="Post not found")
+     if post.status != "pending":
+         raise HTTPException(status_code=400, detail="Only pending posts can be rescheduled")
+-    if payload.scheduled_at < datetime.utcnow():
++    when = to_utc_naive(payload.scheduled_at)
++    if when < datetime.utcnow():
+         raise HTTPException(status_code=400, detail="Cannot reschedule into the past")
+-    post.scheduled_at = payload.scheduled_at
++    post.scheduled_at = when
+     db.commit()
+     log_action(db, user, "UPDATE", "SocialPost", str(post.id),
+-               detail=f"Rescheduled to {payload.scheduled_at.isoformat()}")
++               detail=f"Rescheduled to {when.isoformat()}Z")
+     return {"ok": True, "scheduled_at": post.scheduled_at}
+ 
+ 
+@@ -315,12 +322,13 @@ async def reschedule_blast(
+         raise HTTPException(status_code=404, detail="Blast not found")
+     if blast.status != "pending":
+         raise HTTPException(status_code=400, detail="Only pending blasts can be rescheduled")
+-    if payload.scheduled_at < datetime.utcnow():
++    when = to_utc_naive(payload.scheduled_at)
++    if when < datetime.utcnow():
+         raise HTTPException(status_code=400, detail="Cannot reschedule into the past")
+-    blast.scheduled_at = payload.scheduled_at
++    blast.scheduled_at = when
+     db.commit()
+     log_action(db, user, "UPDATE", "EmailBlast", str(blast.id),
+-               detail=f"Rescheduled to {payload.scheduled_at.isoformat()}")
++               detail=f"Rescheduled to {when.isoformat()}Z")
+     return {"ok": True, "scheduled_at": blast.scheduled_at}
+ 
+ 
+@@ -437,7 +445,7 @@ async def create_blast(
+         body_html=payload.body_html,
+         recipient_list="\n".join(payload.recipients),
+         recipient_count=len(payload.recipients),
+-        scheduled_at=payload.scheduled_at,
++        scheduled_at=to_utc_naive(payload.scheduled_at),
+         status="pending",
+     )
+     db.add(blast)
+@@ -591,7 +599,7 @@ async def ai_schedule(
+                 image_url=item.image_url,
+                 link_url=item.link_url,
+                 connection_ids=conn_csv,
+-                scheduled_at=item.scheduled_at,
++                scheduled_at=to_utc_naive(item.scheduled_at),
+                 status="pending",
+                 ai_generated=True,
+             )
+@@ -629,7 +637,7 @@ async def ai_schedule(
+                 body_html=item.content,
+                 recipient_list=recipients_block,
+                 recipient_count=len(payload.recipients),
+-                scheduled_at=item.scheduled_at,
++                scheduled_at=to_utc_naive(item.scheduled_at),
+                 status="pending",
+                 ai_generated=True,
+             ))
+diff --git a/routes/internal_routes.py b/routes/internal_routes.py
+index 3234dbe..d0ff1e0 100644
+--- a/routes/internal_routes.py
++++ b/routes/internal_routes.py
+@@ -27,6 +27,7 @@ from services.env_config import get_env
+ from services.email_utils import send_blast_email
+ from services.handoff import generate_token, hash_token, default_expiry
+ from services.social_publish import publish_to_connections
++from services.times import MissingZone, to_utc_naive
+ from services import token_wallet
+ 
+ log = logging.getLogger("gootier.internal_handoff")
+@@ -205,6 +206,14 @@ def _resolve_mcp_identity(db: Session, req: "_McpIdentityRequest") -> User:
+     return user
+ 
+ 
++def _utc(value: datetime | None) -> datetime | None:
++    """A time without a zone is refused: guessing would post at the wrong hour."""
++    try:
++        return to_utc_naive(value, require_zone=True)
++    except MissingZone as exc:
++        raise HTTPException(status_code=422, detail={"error": "missing_timezone", "message": str(exc)})
++
++
+ class EnsureAccountRequest(_McpIdentityRequest):
+     pass
+ 
+@@ -278,7 +287,7 @@ async def mcp_schedule_post(req: SchedulePostRequest, response: Response,
+         video_url=req.video_url,
+         link_url=req.link_url,
+         connection_ids=",".join(str(c.id) for c in owned),
+-        scheduled_at=req.scheduled_at,
++        scheduled_at=_utc(req.scheduled_at),
+         status="pending",
+     )
+     db.add(post)
+@@ -338,7 +347,7 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
+         body_html=req.body_html,
+         recipient_list="\n".join(req.recipients),
+         recipient_count=len(req.recipients),
+-        scheduled_at=req.scheduled_at,
++        scheduled_at=_utc(req.scheduled_at),
+         status="pending",
+     )
+     db.add(blast)
+diff --git a/services/times.py b/services/times.py
+new file mode 100644
+index 0000000..a46c4cb
+--- /dev/null
++++ b/services/times.py
+@@ -0,0 +1,17 @@
++"""One rule for times: stored as naive UTC, accepted only with a zone."""
++from datetime import datetime, timezone
++from typing import Optional
++
++
++class MissingZone(ValueError):
++    pass
++
++
++def to_utc_naive(value: Optional[datetime], *, require_zone: bool = False) -> Optional[datetime]:
++    if value is None:
++        return None
++    if value.tzinfo is None:
++        if require_zone:
++            raise MissingZone("scheduled_at needs a time zone, like 2027-01-01T09:00:00-05:00")
++        return value
++    return value.astimezone(timezone.utc).replace(tzinfo=None)

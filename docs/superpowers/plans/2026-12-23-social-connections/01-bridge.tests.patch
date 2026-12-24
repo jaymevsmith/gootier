@@ -1,0 +1,31 @@
+diff --git a/tests/test_old_host_bridge.py b/tests/test_old_host_bridge.py
+new file mode 100644
+index 0000000..6f89639
+--- /dev/null
++++ b/tests/test_old_host_bridge.py
+@@ -0,0 +1,25 @@
++"""Callbacks registered on the old host must finish on the new one, where the session cookie is."""
++import pytest
++from fastapi.testclient import TestClient
++
++
++@pytest.fixture
++def site():
++    import main
++    return TestClient(main.app, follow_redirects=False)      # no `with`: do not start the scheduler
++
++
++def test_old_host_callback_moves_to_the_new_host_uncached(site):
++    r = site.get("/oauth/linkedin/callback?code=a%2Fb&state=1:2", headers={"host": "gootier.jhomeautomation.com"})
++    assert r.status_code == 302
++    assert r.headers["location"] == "https://gootier.biztek.io/oauth/linkedin/callback?code=a%2Fb&state=1:2"
++    assert r.headers["cache-control"] == "no-store"
++
++
++def test_other_old_host_pages_still_move_for_good(site):
++    r = site.get("/privacy", headers={"host": "gootier.jhomeautomation.com"})
++    assert (r.status_code, r.headers["location"]) == (301, "https://gootier.biztek.io/privacy")
++
++
++def test_new_host_is_left_alone(site):
++    assert site.get("/health", headers={"host": "gootier.biztek.io"}).status_code == 200

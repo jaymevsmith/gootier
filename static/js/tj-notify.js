@@ -279,7 +279,9 @@
     clearCookie('_tj_flash');
     try {
       const data = JSON.parse(raw);
-      if (data && data.msg) (TJ.notify[data.kind] || TJ.notify.info)(data.msg);
+      // An error is a sentence to read and act on, so it stays until dismissed.
+      const opts = data && data.kind === 'error' ? { duration: 0 } : undefined;
+      if (data && data.msg) (TJ.notify[data.kind] || TJ.notify.info)(data.msg, opts);
     } catch (_) {}
   });
 })();

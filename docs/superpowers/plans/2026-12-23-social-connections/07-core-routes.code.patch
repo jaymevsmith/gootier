@@ -1,0 +1,901 @@
+diff --git a/main.py b/main.py
+index a921645..ff6738a 100644
+--- a/main.py
++++ b/main.py
+@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
+ load_dotenv()
+ 
+ from models import init_db  # noqa: E402  (load env first)
+-from routes import admin_routes, auth_routes, internal_routes, media_routes, oauth_routes, stripe_routes, web_routes
++from routes import admin_routes, auth_routes, internal_routes, media_file_routes, media_routes, meta_callback_routes, oauth_routes, stripe_routes, web_routes
+ from routes.api_routes import router as api_router
+ from services.csrf import CSRFCookieMiddleware
+ from services.scheduler import scheduler_loop
+@@ -78,6 +78,8 @@ app.include_router(oauth_routes.router)
+ app.include_router(stripe_routes.router)
+ app.include_router(admin_routes.router)
+ app.include_router(media_routes.router)
++app.include_router(media_file_routes.router)
++app.include_router(meta_callback_routes.router)
+ app.include_router(internal_routes.router)
+ app.include_router(api_router)
+ 
+diff --git a/routes/api_routes.py b/routes/api_routes.py
+index 6eae782..6e9b45c 100644
+--- a/routes/api_routes.py
++++ b/routes/api_routes.py
+@@ -15,6 +15,7 @@ from database import get_db
+ from models import (
+     EmailBlast, SocialConnection, SocialPost, User, log_action,
+ )
++from services import connections
+ from services.ai_generator import generate_campaign
+ from services.media import (
+     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
+@@ -226,10 +227,7 @@ async def disconnect(
+     ).first()
+     if not conn:
+         raise HTTPException(status_code=404, detail="Connection not found")
+-    conn.is_active = False
+-    conn.access_token = ""      # NOT NULL column; the privacy page promises the token is gone
+-    conn.refresh_token = None
+-    db.commit()
++    await connections.disconnect(db, conn)
+     log_action(db, user, "DELETE", "SocialConnection", str(conn.id))
+     return {"ok": True}
+ 
+diff --git a/routes/media_file_routes.py b/routes/media_file_routes.py
+new file mode 100644
+index 0000000..9c745db
+--- /dev/null
++++ b/routes/media_file_routes.py
+@@ -0,0 +1,149 @@
++"""Customers' own pictures and videos: upload, list, delete, and the public
++address the social platforms fetch them from."""
++import os
++import re
++import shutil
++import tempfile
++
++from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
++from fastapi.responses import Response, StreamingResponse
++from fastapi.templating import Jinja2Templates
++from sqlalchemy.orm import Session
++from starlette.concurrency import run_in_threadpool
++from starlette.datastructures import UploadFile as StarletteUpload
++
++from auth import get_current_user
++from database import get_db
++from display import install_filters
++from models import MediaFile, SocialPost, User
++from services.media_library import (
++    MAX_VIDEO_BYTES, MediaProblem, delete_file, open_upload_link, public_url, store_file, take_upload_link,
++)
++from services.storage import get_storage
++
++router = APIRouter()
++templates = install_filters(Jinja2Templates(directory="templates"))
++TOO_BIG = "That file is over 300 MB. Export a smaller version and try again."
++
++
++def describe(media: MediaFile, db: Session) -> dict:
++    return {"id": media.id, "kind": media.kind, "url": public_url(media, db), "name": media.name or "",
++            "width": media.width, "height": media.height, "seconds": media.duration_seconds, "size_bytes": media.size_bytes}
++
++
++async def _save(db: Session, user: User, file: UploadFile, source: str) -> MediaFile:
++    fd, path = tempfile.mkstemp()
++    try:
++        with os.fdopen(fd, "wb") as out:
++            await run_in_threadpool(shutil.copyfileobj, file.file, out, 1024 * 1024)
++        return await store_file(db, user, path, source=source, name=file.filename or "")
++    finally:
++        os.unlink(path)
++
++
++async def _incoming(request: Request) -> UploadFile:
++    """The uploaded file. Read by hand: a File() parameter would make FastAPI take in
++    the whole body before any check, sign-in included, had run."""
++    length = request.headers.get("content-length", "")
++    if not length.isdigit():
++        raise HTTPException(status_code=411, detail="The upload did not say how big it is.")
++    if int(length) > MAX_VIDEO_BYTES + 1024 * 1024:
++        raise HTTPException(status_code=413, detail=TOO_BIG)
++    file = (await request.form()).get("file")
++    if not isinstance(file, StarletteUpload):
++        raise HTTPException(status_code=422, detail="Choose a file to upload.")
++    return file
++
++
++@router.post("/api/media/files")
++async def upload_media(request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
++    file = await _incoming(request)
++    try:
++        return describe(await _save(db, user, file, "upload"), db)
++    except MediaProblem as exc:
++        raise HTTPException(status_code=422, detail=str(exc))
++
++
++@router.get("/api/media/files")
++def list_media(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
++    rows = db.query(MediaFile).filter(MediaFile.user_id == user.id, MediaFile.deleted_at.is_(None)).order_by(
++        MediaFile.id.desc()).limit(100).all()
++    return [describe(m, db) for m in rows]
++
++
++@router.delete("/api/media/files/{media_id}")
++def remove_media(media_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
++    media = db.query(MediaFile).filter(MediaFile.id == media_id, MediaFile.user_id == user.id,
++                                       MediaFile.deleted_at.is_(None)).first()
++    if not media:
++        raise HTTPException(status_code=404, detail="File not found")
++    url = public_url(media, db)
++    waiting = db.query(SocialPost).filter(SocialPost.user_id == user.id, SocialPost.status.in_(("pending", "publishing")),
++                                          (SocialPost.image_url == url) | (SocialPost.video_url == url)).count()
++    if waiting:
++        raise HTTPException(status_code=409, detail="A scheduled post uses this file. Cancel the post first.")
++    delete_file(db, media)
++    return {"ok": True}
++
++
++_NAME = re.compile(r"([A-Za-z0-9_-]{20,64})\.(jpg|mp4)")
++
++
++@router.api_route("/media/{name}", methods=["GET", "HEAD"], include_in_schema=False)
++def serve_media(name: str, request: Request, db: Session = Depends(get_db)):
++    """Public on purpose: Facebook, Instagram and TikTok fetch from here. Never redirects (TikTok refuses them)."""
++    match = _NAME.fullmatch(name)
++    media = match and db.query(MediaFile).filter(MediaFile.public_token == match[1], MediaFile.ext == match[2],
++                                                 MediaFile.deleted_at.is_(None)).first()
++    if not media:
++        raise HTTPException(status_code=404, detail="Not found")
++    size, start, end, status = media.size_bytes, 0, media.size_bytes - 1, 200
++    headers = {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex",
++               "Cache-Control": "public, max-age=3600"}
++    wanted = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))
++    if wanted and any(wanted.groups()):
++        first, last = wanted.groups()
++        start = int(first) if first else max(0, size - int(last))
++        end = min(int(last), size - 1) if first and last else size - 1
++        if start > end:
++            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
++        status, headers["Content-Range"] = 206, f"bytes {start}-{end}/{size}"
++    headers["Content-Length"] = str(end - start + 1)
++    if request.method == "HEAD":
++        return Response(status_code=status, headers=headers, media_type=media.mime_type)
++    return StreamingResponse(get_storage().read(media.storage_key, start, end), status_code=status,
++                             headers=headers, media_type=media.mime_type)
++
++
++# ---- the one-file link an AI assistant hands to its customer
++
++def _upload_page(request: Request, status: int = 200, **ctx):
++    response = templates.TemplateResponse(request, "upload_link.html", {"user": None, **ctx}, status_code=status)
++    response.headers.update({"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"})
++    return response
++
++
++@router.get("/u/{token}", include_in_schema=False)
++def upload_link_page(token: str, request: Request, db: Session = Depends(get_db)):
++    return _upload_page(request, state="ready" if open_upload_link(db, token) else "gone")
++
++
++@router.post("/u/{token}", include_in_schema=False)
++async def upload_link_submit(token: str, request: Request, db: Session = Depends(get_db)):
++    if not open_upload_link(db, token):
++        return _upload_page(request, 410, state="gone")
++    file = await _incoming(request)
++    link = open_upload_link(db, token)
++    if not link or not take_upload_link(db, link):
++        return _upload_page(request, 410, state="gone")
++    try:
++        media = await _save(db, db.get(User, link.user_id), file, "assistant")
++    except Exception as exc:
++        link.used_at = None                     # a file we could not take does not spend the link
++        db.commit()
++        if not isinstance(exc, MediaProblem):
++            raise
++        return _upload_page(request, 422, state="ready", problem=str(exc))
++    link.media_file_id = media.id
++    db.commit()
++    return _upload_page(request, state="done", media=describe(media, db))
+diff --git a/routes/meta_callback_routes.py b/routes/meta_callback_routes.py
+new file mode 100644
+index 0000000..50fb2d5
+--- /dev/null
++++ b/routes/meta_callback_routes.py
+@@ -0,0 +1,48 @@
++"""Meta calls these when someone removes Gootier, or asks for deletion, inside Facebook."""
++import secrets
++from datetime import datetime
++
++from fastapi import APIRouter, Depends, Form, HTTPException
++from sqlalchemy.orm import Session
++
++from database import get_db
++from models import DataDeletionRequest, SocialConnection
++from services.connections import erase
++from services.env_config import get_env
++from services.meta_signed_request import parse_signed_request
++
++router = APIRouter()
++
++
++def _meta_user(signed_request: str, db: Session) -> str:
++    payload = parse_signed_request(signed_request, get_env("META_APP_SECRET", "", db=db))
++    if not payload or not payload.get("user_id"):
++        raise HTTPException(status_code=400, detail="invalid signed_request")
++    return str(payload["user_id"])
++
++
++def _connections(db: Session, meta_user_id: str):
++    return db.query(SocialConnection).filter(SocialConnection.platform.in_(("facebook", "instagram")),
++                                             SocialConnection.provider_user_id == meta_user_id).all()
++
++
++@router.post("/oauth/facebook/deauthorize", include_in_schema=False)
++def deauthorize(signed_request: str = Form(""), db: Session = Depends(get_db)):
++    for conn in _connections(db, _meta_user(signed_request, db)):
++        erase(conn)
++    db.commit()
++    return {"ok": True}
++
++
++@router.post("/oauth/facebook/data-deletion", include_in_schema=False)
++def data_deletion(signed_request: str = Form(""), db: Session = Depends(get_db)):
++    found = _connections(db, _meta_user(signed_request, db))
++    for conn in found:
++        erase(conn)
++        conn.account_name, conn.page_id, conn.provider_user_id = "Removed account", None, None
++    row = DataDeletionRequest(code=secrets.token_urlsafe(12), source="facebook",
++                              connections_deleted=len(found), completed_at=datetime.utcnow())
++    db.add(row)
++    db.commit()
++    base = get_env("APP_URL", "", db=db).rstrip("/")
++    return {"url": f"{base}/data-deletion?code={row.code}", "confirmation_code": row.code}
+diff --git a/routes/oauth_routes.py b/routes/oauth_routes.py
+index 0f33946..9518ac7 100644
+--- a/routes/oauth_routes.py
++++ b/routes/oauth_routes.py
+@@ -6,6 +6,7 @@ every platform here treats Gootier as a confidential web client.
+ """
+ import hashlib
+ import hmac
++import re
+ import secrets
+ import time
+ from datetime import datetime, timedelta
+@@ -19,7 +20,8 @@ from sqlalchemy.orm import Session
+ 
+ from auth import SECRET_KEY, get_current_user_optional
+ from database import get_db
+-from models import SocialConnection, User, log_action
++from models import User, log_action
++from services import connections, meta_graph
+ from services.env_config import get_env
+ from services.flash import set_flash
+ from services.next_page import signed_in_redirect
+@@ -54,6 +56,18 @@ def _state_ok(state: str, expected_user_id: int) -> bool:
+     return parts[0] == str(expected_user_id) and 0 <= time.time() - int(parts[1]) <= STATE_SECONDS
+ 
+ 
++def _expiry(token: dict, key: str = "expires_in") -> Optional[datetime]:
++    return datetime.utcnow() + timedelta(seconds=int(token[key])) if token.get(key) else None
++
++
++def _connected(db: Session, user: User, platform: str, names: list[str]) -> RedirectResponse:
++    log_action(db, user, "CREATE", "SocialConnection", detail=f"{platform}: {len(names)} connected")
++    response = RedirectResponse(url="/connections", status_code=303)
++    response.headers["Cache-Control"] = "no-store"
++    set_flash(response, "success", "Connected: " + ", ".join(names))
++    return response
++
++
+ def _connect_user(user: Optional[User]) -> User:
+     if user is None:
+         raise ConnectProblem("signed_out")
+@@ -78,36 +92,26 @@ def _meta_app_secret() -> str: return get_env("META_APP_SECRET", "")
+ def _meta_redirect() -> str:
+     return get_env("META_OAUTH_REDIRECT", "http://localhost:8000/oauth/facebook/callback")
+ 
+-META_SCOPES = (
+-    "pages_manage_posts,pages_read_engagement,pages_show_list,"
+-    "instagram_basic,instagram_content_publish"
+-)
+-META_DIALOG = "https://www.facebook.com/v19.0/dialog/oauth"
+-META_TOKEN  = "https://graph.facebook.com/v19.0/oauth/access_token"
+-META_ACCTS  = "https://graph.facebook.com/v19.0/me/accounts"
+-
+-
+ @router.get("/facebook/start")
+ @friendly("facebook")
+-async def facebook_start(request: Request, user: User = Depends(get_current_user_optional)):
++async def facebook_start(user: User = Depends(get_current_user_optional), db: Session = Depends(get_db)):
+     user = _connect_user(user)
+-    app_id = _meta_app_id()
+-    if not app_id:
++    if not _meta_app_id():
+         raise ConnectProblem("not_configured")
+-    params = {
+-        "client_id": app_id,
+-        "redirect_uri": _meta_redirect(),
+-        "scope": META_SCOPES,
+-        "response_type": "code",
+-        "state": _sign_state(user.id),
+-    }
+-    return RedirectResponse(url=f"{META_DIALOG}?{urlencode(params)}", status_code=303)
++    params = {"client_id": _meta_app_id(), "redirect_uri": _meta_redirect(), "response_type": "code",
++              "state": _sign_state(user.id)}
++    config_id = get_env("META_LOGIN_CONFIG_ID", "", db=db)
++    if config_id:                       # Facebook Login for Business: the permissions live in the configuration
++        params["config_id"] = config_id
++    else:
++        params["scope"] = ",".join(meta_graph.SCOPES)
++        params["auth_type"] = "rerequest"   # ask again for anything they turned down before
++    return RedirectResponse(url=f"{meta_graph.DIALOG}?{urlencode(params)}", status_code=303)
+ 
+ 
+ @router.get("/facebook/callback")
+ @friendly("facebook")
+ async def facebook_callback(
+-    request: Request,
+     code: str = "",
+     state: str = "",
+     error: str = "",
+@@ -115,118 +119,30 @@ async def facebook_callback(
+     db: Session = Depends(get_db),
+ ):
+     _check_callback(user, code, state, error)
+-
+     async with httpx.AsyncClient(timeout=30.0) as client:
+-        token_resp = await client.get(META_TOKEN, params={
+-            "client_id": _meta_app_id(),
+-            "client_secret": _meta_app_secret(),
+-            "redirect_uri": _meta_redirect(),
+-            "code": code,
+-        })
+-        token_resp.raise_for_status()
+-        user_token = token_resp.json().get("access_token")
+-        if not user_token:
+-            raise ConnectProblem("unavailable")
+-
+-        accounts_resp = await client.get(META_ACCTS, params={"access_token": user_token})
+-        accounts_resp.raise_for_status()
+-        pages = accounts_resp.json().get("data", []) or []
+-        if not pages:
+-            raise ConnectProblem("no_pages")
+-
+-        # For each page, also try to fetch the linked Instagram Business account.
+-        ig_targets = []
+-        for page in pages:
+-            page_id = page.get("id")
+-            page_token = page.get("access_token")
+-            if not page_id or not page_token:
+-                continue
+-            try:
+-                ig_resp = await client.get(
+-                    f"https://graph.facebook.com/v19.0/{page_id}",
+-                    params={"fields": "instagram_business_account{username}",
+-                            "access_token": page_token},
+-                )
+-                ig_resp.raise_for_status()
+-                ig = (ig_resp.json().get("instagram_business_account") or {})
+-                ig_id = ig.get("id")
+-                if ig_id:
+-                    ig_targets.append({
+-                        "page_token": page_token,
+-                        "ig_id": ig_id,
+-                        "ig_username": ig.get("username") or ig_id,
+-                    })
+-            except Exception:
+-                continue
+-
+-    # Pre-flight quota across all new connections we're about to add.
+-    existing_fb = {
+-        c.page_id for c in db.query(SocialConnection).filter(
+-            SocialConnection.user_id == user.id,
+-            SocialConnection.platform == "facebook",
+-            SocialConnection.is_active == True,  # noqa: E712
+-        ).all()
+-    }
+-    existing_ig = {
+-        c.page_id for c in db.query(SocialConnection).filter(
+-            SocialConnection.user_id == user.id,
+-            SocialConnection.platform == "instagram",
+-            SocialConnection.is_active == True,  # noqa: E712
+-        ).all()
+-    }
+-    new_fb_count = sum(1 for p in pages if p.get("id") not in existing_fb)
+-    new_ig_count = sum(1 for t in ig_targets if t["ig_id"] not in existing_ig)
+-
++        token = await meta_graph.long_lived_user_token(
++            client, app_id=_meta_app_id(), app_secret=_meta_app_secret(), code=code, redirect_uri=_meta_redirect())
++        granted = await meta_graph.granted_scopes(client, token)
++        if not meta_graph.FACEBOOK_NEEDS <= granted:
++            raise ConnectProblem("missing_permission")
++        person = await meta_graph.user_id(client, token)
++        pages = await meta_graph.list_pages(client, token)
++    if not pages:
++        raise ConnectProblem("no_pages")
++
++    names = []
+     for page in pages:
+-        page_id = page.get("id")
+-        page_token = page.get("access_token")
+-        page_name = page.get("name") or page_id
+-        if not page_id or not page_token:
+-            continue
+-        existing = db.query(SocialConnection).filter(
+-            SocialConnection.user_id == user.id,
+-            SocialConnection.platform == "facebook",
+-            SocialConnection.page_id == page_id,
+-        ).first()
+-        if existing:
+-            existing.access_token = page_token
+-            existing.account_name = page_name
+-            existing.is_active = True
+-        else:
+-            db.add(SocialConnection(
+-                user_id=user.id, platform="facebook",
+-                account_name=page_name, access_token=page_token,
+-                page_id=page_id, is_active=True,
+-            ))
+-
+-    for t in ig_targets:
+-        existing = db.query(SocialConnection).filter(
+-            SocialConnection.user_id == user.id,
+-            SocialConnection.platform == "instagram",
+-            SocialConnection.page_id == t["ig_id"],
+-        ).first()
+-        if existing:
+-            existing.access_token = t["page_token"]
+-            existing.account_name = f"@{t['ig_username']}"
+-            existing.is_active = True
+-        else:
+-            db.add(SocialConnection(
+-                user_id=user.id, platform="instagram",
+-                account_name=f"@{t['ig_username']}",
+-                access_token=t["page_token"], page_id=t["ig_id"],
+-                is_active=True,
+-            ))
+-
++        common = {"access_token": page["access_token"], "scopes": granted, "provider_user_id": person}
++        name = page.get("name") or page["id"]
++        connections.upsert(db, user, platform="facebook", external_id=page["id"], name=name, **common)
++        names.append(name)
++        ig = page.get("instagram_business_account") or {}
++        if ig.get("id") and "instagram_content_publish" in granted:
++            handle = f"@{ig.get('username') or ig['id']}"
++            connections.upsert(db, user, platform="instagram", external_id=ig["id"], name=handle, **common)
++            names.append(handle)
+     db.commit()
+-    log_action(db, user, "CREATE", "SocialConnection",
+-               detail=f"Meta OAuth — {len(pages)} FB page(s), {len(ig_targets)} IG account(s)")
+-
+-    bits = []
+-    if len(pages): bits.append(f"{len(pages)} Facebook Page" + ("s" if len(pages) != 1 else ""))
+-    if len(ig_targets): bits.append(f"{len(ig_targets)} Instagram account" + ("s" if len(ig_targets) != 1 else ""))
+-    response = RedirectResponse(url="/connections", status_code=303)
+-    set_flash(response, "success", "Connected: " + (", ".join(bits) or "(no accounts found)"))
+-    return response
++    return _connected(db, user, "facebook", names)
+ 
+ 
+ # --------------------------------------------------------------------------- #
+@@ -272,52 +188,22 @@ async def linkedin_callback(
+     _check_callback(user, code, state, error)
+ 
+     async with httpx.AsyncClient(timeout=30.0) as client:
+-        token_resp = await client.post(
+-            LI_TOKEN,
+-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+-            data={
+-                "grant_type": "authorization_code",
+-                "code": code,
+-                "redirect_uri": _li_redirect(),
+-                "client_id": _li_client_id(),
+-                "client_secret": _li_client_secret(),
+-            },
+-        )
+-        if token_resp.status_code >= 400:
+-            raise ConnectProblem("unavailable")
+-        token_data = token_resp.json()
+-        access_token = token_data.get("access_token")
+-        if not access_token:
+-            raise ConnectProblem("unavailable")
+-
+-        me_resp = await client.get(LI_USERINFO, headers={"Authorization": f"Bearer {access_token}"})
+-        me = me_resp.json() if me_resp.status_code < 400 else {}
+-        # `sub` is the user's URN id, e.g. "abc123" — full URN is "urn:li:person:abc123"
+-        sub = me.get("sub") or "unknown"
+-        display = me.get("name") or me.get("email") or sub
+-
+-    existing = db.query(SocialConnection).filter(
+-        SocialConnection.user_id == user.id,
+-        SocialConnection.platform == "linkedin",
+-        SocialConnection.page_id == sub,
+-    ).first()
+-    if existing:
+-        existing.access_token = access_token
+-        existing.account_name = display
+-        existing.is_active = True
+-    else:
+-        db.add(SocialConnection(
+-            user_id=user.id, platform="linkedin",
+-            account_name=display,
+-            access_token=access_token,
+-            page_id=sub, is_active=True,
+-        ))
++        token_resp = await client.post(LI_TOKEN, data={
++            "grant_type": "authorization_code", "code": code, "redirect_uri": _li_redirect(),
++            "client_id": _li_client_id(), "client_secret": _li_client_secret()})
++        token_resp.raise_for_status()
++        token = token_resp.json()
++        scopes = set(re.split(r"[ ,]+", token.get("scope", "")))
++        if "w_member_social" not in scopes:
++            raise ConnectProblem("missing_permission")
++        me_resp = await client.get(LI_USERINFO, headers={"Authorization": f"Bearer {token['access_token']}"})
++        me_resp.raise_for_status()
++        me = me_resp.json()
++    name = me.get("name") or "LinkedIn profile"
++    connections.upsert(db, user, platform="linkedin", external_id=me["sub"], name=name, access_token=token["access_token"],
++                       expires_at=_expiry(token), scopes=scopes, provider_user_id=me["sub"])
+     db.commit()
+-    log_action(db, user, "CREATE", "SocialConnection",
+-               detail=f"LinkedIn OAuth — connected {display}")
+-    response = RedirectResponse(url="/connections", status_code=303)
+-    set_flash(response, "success", f"Connected LinkedIn account: {display}.")
+-    return response
++    return _connected(db, user, "linkedin", [name])
+ 
+ 
+ # --------------------------------------------------------------------------- #
+@@ -369,75 +255,29 @@ async def youtube_callback(
+     _check_callback(user, code, state, error)
+ 
+     async with httpx.AsyncClient(timeout=30.0) as client:
+-        token_resp = await client.post(
+-            YT_TOKEN,
+-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+-            data={
+-                "code": code,
+-                "client_id": _yt_client_id(),
+-                "client_secret": _yt_client_secret(),
+-                "redirect_uri": _yt_redirect(),
+-                "grant_type": "authorization_code",
+-            },
+-        )
+-        if token_resp.status_code >= 400:
+-            raise ConnectProblem("unavailable")
+-        token_data = token_resp.json()
+-        access_token = token_data.get("access_token")
+-        refresh_token = token_data.get("refresh_token")
+-        expires_in = int(token_data.get("expires_in", 3600))
+-        if not access_token:
+-            raise ConnectProblem("unavailable")
+-
+-        ch_resp = await client.get(
+-            YT_CHANNELS,
+-            params={"mine": "true", "part": "snippet"},
+-            headers={"Authorization": f"Bearer {access_token}"},
+-        )
+-        if ch_resp.status_code >= 400:
+-            raise ConnectProblem("unavailable")
+-        items = (ch_resp.json() or {}).get("items") or []
+-        if not items:
+-            raise ConnectProblem("no_channel")
+-
+-    expires_at = datetime.utcnow() + timedelta(seconds=expires_in - 60)
+-
+-    for ch in items:
+-        ch_id = ch.get("id")
+-        snippet = ch.get("snippet") or {}
+-        title = snippet.get("title") or ch_id
+-        if not ch_id:
+-            continue
+-        existing = db.query(SocialConnection).filter(
+-            SocialConnection.user_id == user.id,
+-            SocialConnection.platform == "youtube",
+-            SocialConnection.page_id == ch_id,
+-        ).first()
+-        if existing:
+-            existing.access_token = access_token
+-            # Google only returns refresh_token on first consent — preserve
+-            # an existing one if this re-auth didn't include one.
+-            if refresh_token:
+-                existing.refresh_token = refresh_token
+-            existing.account_name = title
+-            existing.expires_at = expires_at
+-            existing.is_active = True
+-        else:
+-            db.add(SocialConnection(
+-                user_id=user.id, platform="youtube",
+-                account_name=title,
+-                access_token=access_token, refresh_token=refresh_token,
+-                page_id=ch_id, expires_at=expires_at,
+-                is_active=True,
+-            ))
+-
++        token_resp = await client.post(YT_TOKEN, data={
++            "grant_type": "authorization_code", "code": code, "redirect_uri": _yt_redirect(),
++            "client_id": _yt_client_id(), "client_secret": _yt_client_secret()})
++        token_resp.raise_for_status()
++        token = token_resp.json()
++        scopes = set(token.get("scope", "").split())
++        if not set(YT_SCOPES.split()) <= scopes:        # Google lets people untick each one
++            raise ConnectProblem("missing_permission")
++        ch_resp = await client.get(YT_CHANNELS, params={"mine": "true", "part": "snippet"},
++                                   headers={"Authorization": f"Bearer {token['access_token']}"})
++        ch_resp.raise_for_status()
++        channels = ch_resp.json().get("items") or []
++    if not channels:
++        raise ConnectProblem("no_channel")
++    names = []
++    for channel in channels:
++        name = channel["snippet"].get("title") or "YouTube channel"
++        connections.upsert(db, user, platform="youtube", external_id=channel["id"], name=name,
++                           access_token=token["access_token"], refresh_token=token.get("refresh_token"),
++                           expires_at=_expiry(token), refresh_expires_at=_expiry(token, "refresh_token_expires_in"), scopes=scopes)
++        names.append(name)
+     db.commit()
+-    log_action(db, user, "CREATE", "SocialConnection",
+-               detail=f"YouTube OAuth — {len(items)} channel(s)")
+-    response = RedirectResponse(url="/connections", status_code=303)
+-    bits = ", ".join(c.get('snippet', {}).get('title', '?') for c in items)
+-    set_flash(response, "success", f"Connected YouTube channel: {bits}.")
+-    return response
++    return _connected(db, user, "youtube", names)
+ 
+ 
+ # Needed by services/social_publish.py for the refresh-token dance
+@@ -471,7 +311,6 @@ def _tt_redirect() -> str:
+ TT_AUTHORIZE = "https://www.tiktok.com/v2/auth/authorize/"
+ TT_TOKEN     = "https://open.tiktokapis.com/v2/oauth/token/"
+ TT_USERINFO  = "https://open.tiktokapis.com/v2/user/info/"
+-TT_SCOPES    = "user.info.basic,video.upload"
+ 
+ 
+ @router.get("/tiktok/start")
+@@ -483,7 +322,7 @@ async def tiktok_start(user: User = Depends(get_current_user_optional)):
+     params = {
+         "client_key": _tt_client_key(),
+         "response_type": "code",
+-        "scope": TT_SCOPES,
++        "scope": get_env("TIKTOK_SCOPES", "") or "user.info.basic,video.upload",
+         "redirect_uri": _tt_redirect(),
+         "state": _sign_state(user.id),
+     }
+@@ -502,57 +341,23 @@ async def tiktok_callback(
+     _check_callback(user, code, state, error)
+ 
+     async with httpx.AsyncClient(timeout=30.0) as client:
+-        token_resp = await client.post(
+-            TT_TOKEN,
+-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+-            data={
+-                "client_key": _tt_client_key(),
+-                "client_secret": _tt_client_secret(),
+-                "code": code,
+-                "grant_type": "authorization_code",
+-                "redirect_uri": _tt_redirect(),
+-            },
+-        )
+-        if token_resp.status_code >= 400:
+-            raise ConnectProblem("unavailable")
+-        token_data = token_resp.json()
+-        access_token = token_data.get("access_token")
+-        refresh_token = token_data.get("refresh_token")
+-        open_id = token_data.get("open_id")
+-        if not access_token or not open_id:
+-            raise ConnectProblem("unavailable")
+-
+-        me_resp = await client.get(
+-            TT_USERINFO,
+-            params={"fields": "open_id,union_id,display_name,avatar_url"},
+-            headers={"Authorization": f"Bearer {access_token}"},
+-        )
+-        me = ((me_resp.json() or {}).get("data") or {}).get("user", {}) if me_resp.status_code < 400 else {}
+-        display = me.get("display_name") or open_id
+-
+-    existing = db.query(SocialConnection).filter(
+-        SocialConnection.user_id == user.id,
+-        SocialConnection.platform == "tiktok",
+-        SocialConnection.page_id == open_id,
+-    ).first()
+-    if existing:
+-        existing.access_token = access_token
+-        existing.refresh_token = refresh_token
+-        existing.account_name = display
+-        existing.is_active = True
+-    else:
+-        db.add(SocialConnection(
+-            user_id=user.id, platform="tiktok",
+-            account_name=display,
+-            access_token=access_token, refresh_token=refresh_token,
+-            page_id=open_id, is_active=True,
+-        ))
++        token_resp = await client.post(TT_TOKEN, data={
++            "grant_type": "authorization_code", "code": code, "redirect_uri": _tt_redirect(),
++            "client_key": _tt_client_key(), "client_secret": _tt_client_secret()})
++        token_resp.raise_for_status()
++        token = token_resp.json()                       # errors can arrive with HTTP 200: no open_id then
++        scopes = set(token.get("scope", "").split(","))
++        if token["open_id"] and not scopes & {"video.upload", "video.publish"}:
++            raise ConnectProblem("missing_permission")
++        me_resp = await client.get(TT_USERINFO, params={"fields": "open_id,display_name"},
++                                   headers={"Authorization": f"Bearer {token['access_token']}"})
++        me = ((me_resp.json().get("data") or {}).get("user") or {}) if me_resp.status_code == 200 else {}
++    name = me.get("display_name") or "TikTok account"
++    connections.upsert(db, user, platform="tiktok", external_id=token["open_id"], name=name,
++                       access_token=token["access_token"], refresh_token=token["refresh_token"],
++                       expires_at=_expiry(token), refresh_expires_at=_expiry(token, "refresh_expires_in"), scopes=scopes)
+     db.commit()
+-    log_action(db, user, "CREATE", "SocialConnection",
+-               detail=f"TikTok OAuth — connected {display}")
+-    response = RedirectResponse(url="/connections", status_code=303)
+-    set_flash(response, "success", f"Connected TikTok account: {display}.")
+-    return response
++    return _connected(db, user, "tiktok", [name])
+ 
+ 
+ # --------------------------------------------------------------------------- #
+diff --git a/routes/web_routes.py b/routes/web_routes.py
+index 44e786d..050f494 100644
+--- a/routes/web_routes.py
++++ b/routes/web_routes.py
+@@ -11,8 +11,9 @@ from sqlalchemy.orm import Session
+ from auth import COOKIE_NAME, get_current_user, get_current_user_optional
+ from database import get_db
+ from display import connect_ai_config, install_filters
+-from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
++from models import DataDeletionRequest, EmailBlast, MediaJob, SocialConnection, SocialPost, User
+ from services.account_deletion import delete_account
++from services.connections import disconnect
+ from services.csrf import get_or_create_token, verify_csrf
+ from services.env_config import get_env
+ from services.flash import set_flash
+@@ -41,8 +42,11 @@ async def root(request: Request, user: User = Depends(get_current_user_optional)
+ 
+ 
+ @router.get("/data-deletion", include_in_schema=False)
+-async def data_deletion_page(request: Request, user: User = Depends(get_current_user_optional)):
+-    return templates.TemplateResponse(request, "data_deletion.html", {"user": user})
++async def data_deletion_page(request: Request, code: str = "", user: User = Depends(get_current_user_optional),
++                             db: Session = Depends(get_db)):
++    """Instructions, plus the status of one request made through Facebook."""
++    done = db.query(DataDeletionRequest).filter(DataDeletionRequest.code == code).first() if code else None
++    return templates.TemplateResponse(request, "data_deletion.html", {"user": user, "code": code, "done": done})
+ 
+ 
+ @router.post("/profile/delete", include_in_schema=False)
+@@ -59,6 +63,8 @@ async def delete_my_account(
+     if user.has_role("admin"):
+         set_flash(back, "error", "Administrator accounts cannot be deleted here.")
+         return back
++    for conn in db.query(SocialConnection).filter(SocialConnection.user_id == user.id).all():
++        await disconnect(db, conn)
+     delete_account(db, user)
+     response = RedirectResponse(url="/", status_code=303)
+     response.delete_cookie(COOKIE_NAME, path="/")
+diff --git a/services/account_deletion.py b/services/account_deletion.py
+index 2aedcc5..bc53b91 100644
+--- a/services/account_deletion.py
++++ b/services/account_deletion.py
+@@ -1,9 +1,14 @@
+ """Deletes a customer's account and everything that belongs to it."""
++import logging
++
+ from sqlalchemy import delete, select, update
+ from sqlalchemy.orm import Session
+ 
+ from database import Base
+-from models import User
++from models import MediaFile, User
++from services.storage import get_storage
++
++logger = logging.getLogger("gootier.account")
+ 
+ 
+ def delete_account(db: Session, user: User) -> None:
+@@ -15,6 +20,7 @@ def delete_account(db: Session, user: User) -> None:
+     processor and the action log stays, without the name.
+     """
+     user_id = user.id
++    files = [key for (key,) in db.query(MediaFile.storage_key).filter(MediaFile.user_id == user_id)]
+     doomed = {"users": select(User.id).where(User.id == user_id)}
+     deletes, clears = [], []
+     for table in Base.metadata.sorted_tables:                   # parents first
+@@ -39,3 +45,9 @@ def delete_account(db: Session, user: User) -> None:
+         db.execute(delete(table).where(column.in_(parent)))
+     db.execute(delete(User).where(User.id == user_id))
+     db.commit()
++    storage = get_storage() if files else None
++    for key in files:
++        try:
++            storage.delete(key)
++        except Exception:                       # the account is gone either way; the file has no link to it now
++            logger.exception("could not delete stored file %s", key)
+diff --git a/services/scheduler.py b/services/scheduler.py
+index 5feee0b..3516090 100644
+--- a/services/scheduler.py
++++ b/services/scheduler.py
+@@ -192,12 +192,22 @@ def _cleanup_expired_handoff_tokens() -> None:
+         db.close()
+ 
+ 
++def _connection_expiry_pass() -> None:
++    from services.connections import expiry_pass
++    db = SessionLocal()
++    try:
++        expiry_pass(db)
++    finally:
++        db.close()
++
++
+ async def scheduler_loop() -> None:
+     logger.info("Gootier scheduler loop starting")
+     tick = 0
+     ANALYTICS_EVERY_TICKS = 10        # 10 min when INTERVAL_SECONDS=60
+     ONBOARDING_EVERY_TICKS = 60 * 12  # 12 hours (the daily-ish cadence is fine — preconditions are idempotent)
+     HANDOFF_REAP_EVERY_TICKS = 60 * 12  # 12 hours — retention window is 1 day, no need to run often
++    CONNECTIONS_EVERY_TICKS = 60 * 24   # daily, and once at every start
+     while True:
+         tick += 1
+         try:
+@@ -207,6 +217,8 @@ async def scheduler_loop() -> None:
+                 await _refresh_recent_analytics()
+             if tick % ONBOARDING_EVERY_TICKS == 0:
+                 _process_onboarding_drip()
++            if tick % CONNECTIONS_EVERY_TICKS == 1:
++                _connection_expiry_pass()
+             if tick % HANDOFF_REAP_EVERY_TICKS == 0:
+                 _cleanup_expired_handoff_tokens()
+         except Exception as e:
+diff --git a/templates/data_deletion.html b/templates/data_deletion.html
+index fedd870..fa4b40c 100644
+--- a/templates/data_deletion.html
++++ b/templates/data_deletion.html
+@@ -10,6 +10,12 @@
+ {% endblock %}
+ 
+ {% block content %}
++{% if code %}
++<div class="card-x mb-4"><div class="card-x-body legal-prose" role="status">
++  {% if done %}<p><strong>Done.</strong> Request {{ done.code }} finished on {{ done.completed_at.strftime('%B %d, %Y') }}. Gootier's access to your Facebook and Instagram accounts was deleted.</p>
++  {% else %}<p>We could not find that request. Check the code, or email <a href="mailto:support@biztek.io">support@biztek.io</a>.</p>{% endif %}
++</div></div>
++{% endif %}
+ <div class="card-x"><div class="card-x-body legal-prose">
+   <h5>Remove one social account</h5>
+   <ol>
+diff --git a/templates/upload_link.html b/templates/upload_link.html
+new file mode 100644
+index 0000000..039d3cf
+--- /dev/null
++++ b/templates/upload_link.html
+@@ -0,0 +1,25 @@
++{% extends "public_base.html" %}
++{% block title %}Add a file &middot; Gootier{% endblock %}
++{% block page_header %}
++<div class="page-header-row"><div>
++  <h1>{% if state == "done" %}Your file is ready{% elif state == "gone" %}This link has ended{% else %}Add a picture or video{% endif %}</h1>
++</div></div>
++{% endblock %}
++{% block content %}
++<div class="card-x"><div class="card-x-body legal-prose">
++{% if state == "done" %}
++  <p>Go back to your assistant and say it is uploaded. It can use the file now.</p>
++  {% if media.kind == "video" %}<video src="{{ media.url }}" controls preload="metadata" style="max-width:100%"></video>
++  {% else %}<img src="{{ media.url }}" alt="Your uploaded picture" style="max-width:100%">{% endif %}
++{% elif state == "gone" %}
++  <p>Upload links work once, for 30 minutes. Ask your assistant for a new one.</p>
++{% else %}
++  {% if problem %}<div class="alert alert-danger" role="alert">{{ problem }}</div>{% endif %}
++  <form method="post" enctype="multipart/form-data">
++    <label class="form-label" for="file">Choose one file. Videos: MP4 or MOV, up to 300 MB. Pictures: up to 20 MB.</label>
++    <input class="form-control mb-3" id="file" type="file" name="file" accept="image/*,video/mp4,video/quicktime" required>
++    <button class="btn tj-grad-btn" type="submit">Upload</button>
++  </form>
++{% endif %}
++</div></div>
++{% endblock %}

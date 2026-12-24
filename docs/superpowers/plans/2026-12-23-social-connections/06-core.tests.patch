@@ -1,0 +1,596 @@
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 2637243..0083eb8 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -1,4 +1,4 @@
+-"""Shared pytest fixtures: an isolated in-memory SQLite database.
++"""Shared pytest fixtures: an isolated throwaway SQLite database.
+ 
+ Isolation here has to cover two separate ways request-handling code reaches
+ the database, because covering only the first one is what made
+@@ -27,7 +27,7 @@ import httpx
+ import pytest
+ from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+-from sqlalchemy import create_engine
++from sqlalchemy import create_engine, event
+ from sqlalchemy.orm import sessionmaker
+ from sqlalchemy.pool import StaticPool
+ 
+@@ -39,19 +39,22 @@ from services.csrf import CSRFCookieMiddleware
+ 
+ 
+ @pytest.fixture
+-def test_engine():
+-    """One in-memory SQLite database per test, with the full schema created.
+-
+-    `StaticPool` + `check_same_thread=False` keep every connection pointed at
+-    the same in-memory database, so the request session, the `db` fixture and
+-    any `SessionLocal()` opened deep inside the code under test all see the
+-    same rows (and so TestClient's worker thread can use it).
++def test_engine(tmp_path):
++    """One throwaway SQLite database per test, with the full schema created.
++
++    A file, not `:memory:`, so every session gets its own connection the way it
++    does on Postgres. In-memory SQLite needs one shared connection, and there any
++    second session (get_env() opens one, and so does saving an encrypted token)
++    rolls back the first one's uncommitted rows when it closes. WAL lets those
++    sessions read while another is mid-write.
+     """
+-    engine = create_engine(
+-        "sqlite:///:memory:",
+-        connect_args={"check_same_thread": False},
+-        poolclass=StaticPool,
+-    )
++    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}", connect_args={"check_same_thread": False})
++
++    @event.listens_for(engine, "connect")
++    def _pragmas(conn, _record):
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("PRAGMA synchronous=OFF")
++
+     Base.metadata.create_all(bind=engine)
+     try:
+         yield engine
+diff --git a/tests/test_connect_repair.py b/tests/test_connect_repair.py
+index 748b29c..5ec92a4 100644
+--- a/tests/test_connect_repair.py
++++ b/tests/test_connect_repair.py
+@@ -112,7 +112,7 @@ def test_provider_failure_never_shows_provider_text(web, provider, platform):
+ def _google(items):
+     def answer(request):
+         if "token" in request.url.path:
+-            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600})
++            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600, "scope": oauth_routes.YT_SCOPES})
+         return httpx.Response(200, json={"items": items})
+     return answer
+ 
+diff --git a/tests/test_connection_health.py b/tests/test_connection_health.py
+new file mode 100644
+index 0000000..f075ff0
+--- /dev/null
++++ b/tests/test_connection_health.py
+@@ -0,0 +1,232 @@
++"""Connecting, renewing, lapsing, disconnecting, and Meta's own removal calls."""
++import asyncio
++import base64
++import hashlib
++import hmac
++import json
++from datetime import datetime, timedelta
++from urllib.parse import parse_qs, unquote, urlsplit
++
++import httpx
++import pytest
++
++from models import DataDeletionRequest, SocialConnection
++from routes import oauth_routes
++from services import connections
++from services.meta_signed_request import parse_signed_request
++from tests.web_helpers import APP, answer_with, browser, person
++
++R = httpx.Response
++CLIENT = "routes.oauth_routes.httpx.AsyncClient"
++
++
++@pytest.fixture(autouse=True)
++def _env(monkeypatch):
++    monkeypatch.setenv("APP_URL", APP)
++    monkeypatch.setenv("META_APP_ID", "app")
++    monkeypatch.setenv("META_APP_SECRET", "shh")
++
++
++def come_back(site, user, platform):
++    return site.get(f"/oauth/{platform}/callback", params={"code": "x", "state": oauth_routes._sign_state(user.id)})
++
++
++def said(resp):
++    return json.loads(unquote(resp.cookies["_tj_flash"]))["msg"]
++
++
++def make(db, owner, platform, **kw):
++    row = SocialConnection(user_id=owner.id, platform=platform, account_name="Ann <b>", page_id="1", is_active=True,
++                           **{"access_token": "old", **kw})
++    db.add(row)
++    db.commit()
++    return row
++
++
++# ---- Meta
++
++PAGE = {"id": "P1", "name": "Ann's Bakery", "access_token": "page-token", "tasks": ["CREATE_CONTENT"],
++        "instagram_business_account": {"id": "I1", "username": "annsbakery"}}
++ALL = ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "business_management", "instagram_basic", "instagram_content_publish"]
++
++
++def meta(granted=ALL, pages=(PAGE,)):
++    calls = []
++
++    def handler(request):
++        calls.append(request)
++        path, q = request.url.path, dict(request.url.params)
++        if path.endswith("/oauth/access_token"):
++            return R(200, json={"access_token": "long" if q.get("grant_type") == "fb_exchange_token" else "short"})
++        assert q["access_token"] == "long"
++        if path.endswith("/me/permissions"):
++            return R(200, json={"data": [{"permission": p, "status": "granted"} for p in granted]})
++        if path.endswith("/me/accounts"):
++            return R(200, json={"data": list(pages)})
++        return R(200, json={"id": "U1"})
++    handler.calls = calls
++    return handler
++
++
++def test_facebook_and_instagram_connect_with_the_long_lived_token(test_engine, db, monkeypatch):
++    ann, handler = person(db), meta()
++    answer_with(monkeypatch, CLIENT, handler)
++    with browser(test_engine, ann) as site:
++        assert said(come_back(site, ann, "facebook")) == "Connected: Ann's Bakery, @annsbakery"
++    rows = {c.platform: c for c in db.query(SocialConnection)}
++    assert (rows["facebook"].page_id, rows["instagram"].page_id) == ("P1", "I1")
++    assert {c.access_token for c in rows.values()} == {"page-token"}
++    assert {c.provider_user_id for c in rows.values()} == {"U1"}
++    assert all("/v27.0/" in c.url.path for c in handler.calls)
++
++
++@pytest.mark.parametrize("handler,words", [
++    (meta(granted=["pages_show_list"]), "permission was left off"),
++    (meta(pages=[]), "No Facebook Page"),
++    (meta(pages=[{**PAGE, "tasks": ["ANALYZE"]}]), "No Facebook Page"),
++])
++def test_facebook_says_what_is_missing(test_engine, db, monkeypatch, handler, words):
++    ann = person(db)
++    answer_with(monkeypatch, CLIENT, handler)
++    with browser(test_engine, ann) as site:
++        assert words in said(come_back(site, ann, "facebook"))
++    assert db.query(SocialConnection).count() == 0
++
++
++def test_the_login_configuration_replaces_the_permission_list(test_engine, db, monkeypatch):
++    with browser(test_engine, person(db)) as site:
++        asked = parse_qs(urlsplit(site.get("/oauth/facebook/start").headers["location"]).query)
++        assert "business_management" in asked["scope"][0]
++        monkeypatch.setenv("META_LOGIN_CONFIG_ID", "cfg")
++        asked = parse_qs(urlsplit(site.get("/oauth/facebook/start").headers["location"]).query)
++        assert asked["config_id"] == ["cfg"] and "scope" not in asked
++
++
++def signed(payload, secret="shh"):
++    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
++    sig = hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest()
++    return base64.urlsafe_b64encode(sig).decode().rstrip("=") + "." + body
++
++
++def test_signed_requests():
++    good = signed({"user_id": "U1", "algorithm": "HMAC-SHA256"})
++    assert parse_signed_request(good, "shh")["user_id"] == "U1"
++    for bad, secret in ((good, "other"), (good, ""), ("", "shh"), ("a.b.c", "shh"), ("é.é", "shh"), (signed([1]), "shh"),
++                        (signed({"user_id": "U1", "algorithm": "none"}), "shh")):
++        assert parse_signed_request(bad, secret) is None
++
++
++def test_meta_deletion_erases_only_that_person_and_reports_it(test_engine, db):
++    ann, bob = person(db), person(db, "bob")
++    make(db, ann, "facebook", provider_user_id="U1")
++    make(db, bob, "facebook", provider_user_id="U2")
++    with browser(test_engine) as site:
++        assert site.post("/oauth/facebook/data-deletion", data={"signed_request": signed({"user_id": "U1"}, "forged")}).status_code == 400
++        r = site.post("/oauth/facebook/data-deletion", data={"signed_request": signed({"user_id": "U1"})}).json()
++        assert r["url"] == f"{APP}/data-deletion?code={r['confirmation_code']}"
++        assert "Done." in site.get(f"/data-deletion?code={r['confirmation_code']}").text
++        assert "could not find" in site.get("/data-deletion?code=nope").text
++    db.expire_all()
++    gone, kept = db.query(SocialConnection).order_by(SocialConnection.id)
++    assert (gone.access_token, gone.page_id, gone.account_name, gone.is_active) == ("", None, "Removed account", False)
++    assert (kept.access_token, kept.is_active) == ("old", True)
++    assert db.query(DataDeletionRequest).one().connections_deleted == 1
++
++
++def test_meta_deauthorize_forgets_the_token(test_engine, db):
++    make(db, person(db), "instagram", provider_user_id="U1")
++    with browser(test_engine) as site:
++        assert site.post("/oauth/facebook/deauthorize", data={"signed_request": signed({"user_id": "U1"})}).json() == {"ok": True}
++    db.expire_all()
++    assert db.query(SocialConnection).one().access_token == ""
++
++
++# ---- the others
++
++def test_linkedin_records_when_it_ends_and_reconnecting_heals(test_engine, db, monkeypatch):
++    ann = person(db)
++    make(db, ann, "linkedin", status="needs_reconnect", status_reason="expired")
++    answer_with(monkeypatch, CLIENT, lambda q: R(200, json={"access_token": "new", "expires_in": 5184000, "scope": "email,openid,profile,w_member_social"})
++                if "accessToken" in q.url.path else R(200, json={"sub": "1", "name": "Ann"}))
++    with browser(test_engine, ann) as site:
++        assert "Ann" in said(come_back(site, ann, "linkedin"))
++    db.expire_all()
++    conn = db.query(SocialConnection).one()
++    assert (conn.status, conn.status_reason, conn.access_token) == ("active", None, "new")
++    assert conn.expires_at > datetime.utcnow() + timedelta(days=59)
++
++
++@pytest.mark.parametrize("platform,token", [
++    ("linkedin", {"access_token": "a", "expires_in": 9, "scope": "openid,profile"}),
++    ("youtube", {"access_token": "a", "expires_in": 9, "scope": "https://www.googleapis.com/auth/youtube.upload"}),
++    ("tiktok", {"access_token": "a", "refresh_token": "r", "open_id": "o", "expires_in": 9, "scope": "user.info.basic"}),
++])
++def test_an_unticked_permission_is_explained(test_engine, db, monkeypatch, platform, token):
++    ann = person(db)
++    answer_with(monkeypatch, CLIENT, lambda q: R(200, json=token))
++    with browser(test_engine, ann) as site:
++        assert "permission was left off" in said(come_back(site, ann, platform))
++
++
++def test_tiktok_refusal_inside_http_200_is_not_a_crash(test_engine, db, monkeypatch):
++    ann = person(db)
++    answer_with(monkeypatch, CLIENT, lambda q: R(200, json={"error": "invalid_grant"}))
++    with browser(test_engine, ann) as site:
++        assert "did not answer properly" in said(come_back(site, ann, "tiktok"))
++
++
++def fresh(db, conn, monkeypatch, handler):
++    answer_with(monkeypatch, "services.connections._new_client", handler)
++    return asyncio.run(connections.fresh_token(db, conn.id))
++
++
++def test_tiktok_renewal_saves_both_new_tokens(db, monkeypatch):
++    conn = make(db, person(db), "tiktok", refresh_token="r1", expires_at=datetime.utcnow() + timedelta(minutes=5))
++    got = fresh(db, conn, monkeypatch, lambda q: R(200, json={"access_token": "a2", "refresh_token": "r2", "expires_in": 7200, "refresh_expires_in": 15552000}))
++    db.expire_all()
++    assert (got, conn.access_token, conn.refresh_token) == ("a2", "a2", "r2")
++
++
++def test_a_refused_renewal_asks_for_a_reconnect(db, monkeypatch):
++    conn = make(db, person(db), "youtube", refresh_token="r1", expires_at=datetime.utcnow())
++    with pytest.raises(connections.ReconnectNeeded):
++        fresh(db, conn, monkeypatch, lambda q: R(400, json={"error": "invalid_grant"}))
++    assert conn.status == "needs_reconnect"
++
++
++def test_a_provider_outage_keeps_the_connection(db, monkeypatch):
++    conn = make(db, person(db), "youtube", refresh_token="r1", expires_at=datetime.utcnow())
++    with pytest.raises(httpx.HTTPStatusError):
++        fresh(db, conn, monkeypatch, lambda q: R(503, json={}))
++    assert conn.status == "active"
++
++
++def test_disconnect_cancels_at_the_provider_and_forgets_even_if_that_fails(test_engine, db, monkeypatch):
++    ann, sent = person(db), []
++    make(db, ann, "tiktok", refresh_token="r")
++    make(db, ann, "youtube", refresh_token="r")
++
++    def handler(request):
++        sent.append(request.url.path)
++        if "tiktok" in request.url.host:
++            return R(200, json={})
++        raise httpx.ConnectError("down")
++    answer_with(monkeypatch, "services.connections._new_client", handler)
++    with browser(test_engine, ann) as site:
++        assert [site.delete(f"/api/social/connections/{i}").status_code for i in (1, 2)] == [200, 200]
++    assert sent == ["/v2/oauth/revoke/", "/revoke"]
++    db.expire_all()
++    assert {(c.access_token, c.refresh_token, c.status) for c in db.query(SocialConnection)} == {("", None, "disconnected")}
++
++
++def test_customers_are_told_once_before_a_connection_ends(db, monkeypatch):
++    ann, mail = person(db), []
++    monkeypatch.setattr(connections, "send_blast_email", lambda subject, html, to: mail.append((subject, html, to)))
++    now = datetime.utcnow()
++    soon = make(db, ann, "linkedin", expires_at=now + timedelta(days=5))
++    over = make(db, ann, "tiktok", refresh_expires_at=now - timedelta(days=1), expires_at=now)
++    fine = make(db, ann, "youtube", expires_at=now)             # renews itself
++    assert (connections.expiry_pass(db), connections.expiry_pass(db)) == (2, 0)
++    assert [c.status for c in (soon, over, fine)] == ["active", "needs_reconnect", "active"]
++    assert mail[0][0] == "Reconnect LinkedIn to keep posting"
++    assert "Ann &lt;b&gt;" in mail[0][1] and mail[0][2] == ["ann@example.com"]
+diff --git a/tests/test_db_isolation.py b/tests/test_db_isolation.py
+index 832e457..954693c 100644
+--- a/tests/test_db_isolation.py
++++ b/tests/test_db_isolation.py
+@@ -21,7 +21,7 @@ def test_session_local_is_bound_to_the_test_database():
+     """Nothing opened via `SessionLocal()` may reach `./gootier.db`."""
+     bind = database.SessionLocal.kw.get("bind")
+     assert bind is not None
+-    assert bind.url.database == ":memory:", (
++    assert bind.url.database.endswith("test.db"), (
+         f"SessionLocal is bound to {bind.url!r} — tests would read the "
+         "developer's real database"
+     )
+diff --git a/tests/test_media_files.py b/tests/test_media_files.py
+new file mode 100644
+index 0000000..7193ce6
+--- /dev/null
++++ b/tests/test_media_files.py
+@@ -0,0 +1,185 @@
++"""Real files through real ffmpeg: what is accepted, how it is served, who can touch it."""
++import asyncio
++import re
++import subprocess
++from datetime import datetime, timedelta
++
++import httpx
++import pytest
++
++from models import MediaFile, MediaUploadLink, SocialPost
++from services import media_library
++from services.media_library import MediaProblem
++from services.storage import LocalStorage, get_storage
++from tests.web_helpers import APP, browser, person
++
++
++@pytest.fixture(autouse=True)
++def _env(monkeypatch, tmp_path):
++    monkeypatch.setenv("APP_URL", APP)
++    monkeypatch.setenv("MEDIA_LOCAL_DIR", str(tmp_path / "store"))
++
++
++@pytest.fixture(scope="module")
++def files(tmp_path_factory):
++    d = tmp_path_factory.mktemp("media")
++
++    def make(name, *args):
++        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", *args, str(d / name)], check=True)
++    make("wide.png", "color=red:s=3000x1500", "-frames:v", "1")
++    make("clip.mp4", "color=blue:s=320x240:d=1:r=25", "-c:v", "libx264", "-pix_fmt", "yuv420p")
++    make("clip.avi", "color=blue:s=320x240:d=1:r=25", "-c:v", "mpeg4")
++    (d / "page.jpg").write_text("<html>not a picture</html>")
++    return d
++
++
++def upload(site, path, url="/api/media/files", name=None):
++    with open(path, "rb") as fh:
++        return site.post(url, files={"file": (name or path.name, fh, "application/octet-stream")})
++
++
++def test_a_png_becomes_a_jpeg_every_platform_takes(test_engine, db, files):
++    with browser(test_engine, person(db)) as site:
++        got = upload(site, files / "wide.png").json()
++        assert (got["kind"], got["width"], got["height"]) == ("image", 1440, 720)
++        assert re.fullmatch(re.escape(APP) + r"/media/[\w-]{43}\.jpg", got["url"])
++        served = site.get(got["url"].removeprefix(APP))
++        assert (served.headers["content-type"], served.content[:2]) == ("image/jpeg", b"\xff\xd8")
++
++
++def test_a_video_is_kept_as_it_is_and_served_in_ranges(test_engine, db, files):
++    raw = (files / "clip.mp4").read_bytes()
++    with browser(test_engine, person(db)) as site:
++        path = upload(site, files / "clip.mp4").json()["url"].removeprefix(APP)
++        site.cookies.clear()                                    # platforms are not signed in
++        whole = site.get(path)
++        assert (whole.status_code, whole.content) == (200, raw)
++        assert whole.headers["x-content-type-options"] == "nosniff"
++        head = site.head(path)
++        assert (head.status_code, head.headers["content-length"], head.content) == (200, str(len(raw)), b"")
++        for asked, start, end in (("bytes=0-9", 0, 9), ("bytes=100-", 100, len(raw) - 1), ("bytes=-5", len(raw) - 5, len(raw) - 1)):
++            part = site.get(path, headers={"Range": asked})
++            assert (part.status_code, part.content) == (206, raw[start:end + 1])
++            assert part.headers["content-range"] == f"bytes {start}-{end}/{len(raw)}"
++        assert site.get(path, headers={"Range": f"bytes={len(raw)}-"}).status_code == 416
++
++
++@pytest.mark.parametrize("name", ["page.jpg", "clip.avi"])
++def test_the_bytes_decide_not_the_name(test_engine, db, files, name):
++    with browser(test_engine, person(db)) as site:
++        r = upload(site, files / name, name="innocent.mp4")
++    assert r.status_code == 422 and "Gootier can read" in r.json()["detail"] or "Use an MP4" in r.json()["detail"]
++    assert db.query(MediaFile).count() == 0
++
++
++def test_too_big_is_refused_from_the_header_alone(test_engine, db):
++    with browser(test_engine, person(db)) as site:
++        r = site.post("/api/media/files", content=b"x", headers={"content-length": str(400 * 1024 * 1024), "content-type": "multipart/form-data; boundary=a"})
++    assert r.status_code == 413
++
++
++def test_uploading_needs_a_sign_in(test_engine, files):
++    with browser(test_engine) as site:
++        assert upload(site, files / "wide.png").status_code == 401
++
++
++def test_customers_only_see_and_delete_their_own(test_engine, db, files):
++    ann, bob = person(db), person(db, "bob")
++    with browser(test_engine, ann) as site:
++        made = upload(site, files / "wide.png").json()
++    with browser(test_engine, bob) as site:
++        assert site.get("/api/media/files").json() == []
++        assert site.delete(f"/api/media/files/{made['id']}").status_code == 404
++    with browser(test_engine, ann) as site:
++        db.add(SocialPost(user_id=ann.id, content="x", connection_ids="1", image_url=made["url"], status="pending"))
++        db.commit()
++        assert site.delete(f"/api/media/files/{made['id']}").status_code == 409
++        db.query(SocialPost).delete()
++        db.commit()
++        assert site.delete(f"/api/media/files/{made['id']}").status_code == 200
++        assert site.get(made["url"].removeprefix(APP)).status_code == 404
++
++
++def test_an_upload_link_takes_one_file_once(test_engine, db, files):
++    ann = person(db)
++    link, url = media_library.new_upload_link(db, ann)
++    path = url.removeprefix(APP)
++    with browser(test_engine) as site:
++        assert "Choose one file" in site.get(path).text
++        bad = upload(site, files / "page.jpg", path)
++        assert bad.status_code == 422 and "Choose one file" in bad.text     # still usable
++        assert "Your file is ready" in upload(site, files / "wide.png", path).text
++        assert upload(site, files / "wide.png", path).status_code == 410
++    db.expire_all()
++    assert db.query(MediaFile).one().user_id == ann.id
++    assert db.query(MediaUploadLink).one().media_file_id == db.query(MediaFile).one().id
++
++
++def test_an_old_upload_link_is_over(test_engine, db):
++    link, url = media_library.new_upload_link(db, person(db))
++    link.expires_at = datetime.utcnow() - timedelta(seconds=1)
++    db.commit()
++    with browser(test_engine) as site:
++        assert "This link has ended" in site.get(url.removeprefix(APP)).text
++
++
++# ---- copying from a link must not reach inside our own network
++
++def fetch(db, user, url, handler, monkeypatch, resolves):
++    monkeypatch.setattr(media_library.socket, "getaddrinfo",
++                        lambda host, port, **kw: [(2, 1, 6, "", (ip, port)) for ip in resolves[host]])
++    return asyncio.run(media_library.import_from_url(db, user, url, transport=httpx.MockTransport(handler)))
++
++
++def test_a_public_link_is_copied_in(db, files, monkeypatch):
++    seen = []
++
++    def handler(request):
++        seen.append((request.url.host, request.headers["host"], request.extensions["sni_hostname"]))
++        return httpx.Response(200, content=(files / "wide.png").read_bytes())
++    got = fetch(db, person(db), "https://cdn.example.com/a", handler, monkeypatch, {"cdn.example.com": ["93.184.216.34"]})
++    assert got.kind == "image"
++    assert seen == [("93.184.216.34", "cdn.example.com", "cdn.example.com")]        # dials the address it checked
++
++
++@pytest.mark.parametrize("ips", [["127.0.0.1"], ["10.0.0.5"], ["169.254.169.254"], ["fd12::1"], ["93.184.216.34", "10.0.0.5"]])
++def test_private_addresses_are_refused(db, monkeypatch, ips):
++    with pytest.raises(MediaProblem):
++        fetch(db, person(db), "https://sneaky.example/a", lambda r: pytest.fail("must not connect"), monkeypatch, {"sneaky.example": ips})
++
++
++def test_a_redirect_to_a_private_address_is_refused(db, monkeypatch):
++    def handler(request):
++        assert request.url.host == "93.184.216.34"
++        return httpx.Response(302, headers={"location": "https://inside.example/secret"})
++    with pytest.raises(MediaProblem):
++        fetch(db, person(db), "https://ok.example/a", handler, monkeypatch, {"ok.example": ["93.184.216.34"], "inside.example": ["10.0.0.5"]})
++
++
++@pytest.mark.parametrize("url", ["http://ok.example/a", "file:///etc/passwd", "https://user:pw@ok.example/a", "nonsense"])
++def test_only_plain_https_links(db, monkeypatch, url):
++    with pytest.raises(MediaProblem):
++        fetch(db, person(db), url, lambda r: pytest.fail("must not connect"), monkeypatch, {"ok.example": ["93.184.216.34"]})
++
++
++# ---- storage
++
++def test_storage_keys_cannot_leave_the_folder(tmp_path):
++    with pytest.raises(ValueError):
++        list(LocalStorage(str(tmp_path / "in")).read("../out", 0, 1))
++
++
++def test_production_refuses_to_keep_files_on_its_own_disk(monkeypatch):
++    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
++    with pytest.raises(RuntimeError):
++        get_storage()
++
++
++def test_deleting_the_account_deletes_the_files(db, files, tmp_path):
++    from services.account_deletion import delete_account
++    ann = person(db)
++    asyncio.run(media_library.store_file(db, ann, str(files / "wide.png"), source="upload"))
++    stored = lambda: [p for p in (tmp_path / "store").rglob("*") if p.is_file()]
++    assert len(stored()) == 1
++    delete_account(db, ann)
++    assert stored() == []
+diff --git a/tests/test_startup.py b/tests/test_startup.py
+new file mode 100644
+index 0000000..2fba1e4
+--- /dev/null
++++ b/tests/test_startup.py
+@@ -0,0 +1,27 @@
++"""Two workers start at the same moment on a deploy that adds a table."""
++import pytest
++from sqlalchemy.exc import IntegrityError
++
++import models
++
++
++def test_the_worker_that_loses_the_race_looks_again(monkeypatch):
++    calls = []
++
++    def create_all(bind):
++        calls.append(1)
++        if len(calls) == 1:
++            raise IntegrityError("CREATE TABLE", {}, Exception("duplicate key"))
++    monkeypatch.setattr(models.Base.metadata, "create_all", create_all)
++    monkeypatch.setattr(models.time, "sleep", lambda s: None)
++    models._create_tables()
++    assert len(calls) == 2
++
++
++def test_a_real_failure_still_stops_the_start(monkeypatch):
++    def create_all(bind):
++        raise IntegrityError("CREATE TABLE", {}, Exception("broken"))
++    monkeypatch.setattr(models.Base.metadata, "create_all", create_all)
++    monkeypatch.setattr(models.time, "sleep", lambda s: None)
++    with pytest.raises(IntegrityError):
++        models._create_tables()
+diff --git a/tests/web_helpers.py b/tests/web_helpers.py
+new file mode 100644
+index 0000000..fc38006
+--- /dev/null
++++ b/tests/web_helpers.py
+@@ -0,0 +1,45 @@
++"""A signed-in browser on the whole app, without starting the scheduler."""
++from contextlib import contextmanager
++
++import httpx
++from fastapi.testclient import TestClient
++from sqlalchemy.orm import sessionmaker
++
++import auth
++import main     # at the top: importing it under a patched httpx breaks other libraries
++from database import get_db
++from models import User
++
++RealClient = httpx.AsyncClient
++APP = "https://gootier.biztek.io"
++
++
++def person(db, name="ann", **kw):
++    row = User(username=name, email=f"{name}@example.com", hashed_password="x", is_active=True, is_verified=True, **kw)
++    db.add(row)
++    db.commit()
++    return row
++
++
++@contextmanager
++def browser(test_engine, user=None):
++    def override():
++        session = sessionmaker(bind=test_engine)()
++        try:
++            yield session
++        finally:
++            session.close()
++
++    main.app.dependency_overrides[get_db] = override
++    client = TestClient(main.app, follow_redirects=False)
++    if user is not None:
++        client.cookies.set(auth.COOKIE_NAME, auth.create_access_token(user.id))
++    try:
++        yield client
++    finally:
++        main.app.dependency_overrides.clear()
++
++
++def answer_with(monkeypatch, target, handler):
++    """Make `target` (a dotted name of an httpx client factory) talk to `handler`."""
++    monkeypatch.setattr(target, lambda *a, **kw: RealClient(transport=httpx.MockTransport(handler)))
