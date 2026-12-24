@@ -1,7 +1,7 @@
 ---
 phase: testing
-milestone: "Social connections, customer-ready: spec, plan and submission pack written, awaiting approval (2026-12-23)"
-progress: 75
+milestone: "2026-12-24: own logo LIVE. | Tokens only, no plans: all 11 tasks built, PR open, awaiting Token Service PR #96 + operator steps (2026-12-19)"
+progress: 90
 tags: [fastapi, sqlalchemy, stripe, fal-ai, anthropic]
 connects_to:
   - to: Jhome-Token-Service
@@ -17,5 +17,3 @@ Social-media scheduling/publishing SaaS (FB/IG/LinkedIn/YouTube/TikTok). Jhome T
 **2026-12-19 — tokens only, no plans.** Spec `docs/superpowers/specs/2026-12-19-gootier-tokens-only-design.md` (approved) and plan `docs/superpowers/plans/2026-12-19-gootier-tokens-only-plan.md`. Removes tiers, quotas and subscription billing (0 paying subscribers in production); meters the AI campaign builder and email blasts; house 402 flow and token badge; MCP routes metered through the shared Backoffice wallet. Must ship before the MCP Server turns ENABLE_GOOTIER_TOOLS on. Note: the trial is now the fleet-standard 250 (the 2M figure above is the 2026-07 value).
 
 **2026-12-19 — Connect your AI.** `GET /connect-ai` plus a sidebar link and a More tile hand the signed-in user to the Gootier MCP; hidden until `GOOTIER_MCP_URL` and `GOOTIER_HANDOFF_KEY` are both set. PR open, not merged.
-
-**2026-12-23 — Social connections, customer-ready.** Spec, plan and submission pack written; nothing built. Finding: Gootier has never published a post, and every account connection has failed at the callback since the 2026-10-11 host change. Progress lowered from 90 to 75 for that reason. Next: the user approves the open decisions, the owner fixes five settings, then PR 1.

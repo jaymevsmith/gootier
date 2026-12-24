@@ -1419,3 +1419,22 @@ and TikTok items (listed in the submission pack). Not tested: any real platform 
 reading `railway.toml` as config on 2027-01-01.
 
 **To continue:** after approval, start a build session on the plan, beginning with Task 1.
+
+## Own logo on the app (2026-12-23)
+
+Branch `feat/app-logo`, committed locally. **Not pushed, not merged, not deployed.**
+
+- The four files in `static/icons/` are now the Gootier logo (same names). Added `favicon.ico`, `favicon-32.png`,
+  `favicon-64.png`; the three base templates link them instead of the 192/512 app icons.
+- `static/sw.js` cache `gootier-v2` to `gootier-v3` (`/static/*` is cache-first).
+- The bar, sign-in and public-header wordmarks are text ("Gootier") and were left as they are.
+- Full suite: `python -m pytest -q`, 283 passed (Python 3.12 venv outside the repo; the Dockerfile uses 3.11).
+- Open: browser and phone install checks. Icon links carry no version query; an already installed home-screen
+  icon may keep the old picture until reinstalled.
+
+## Own logo: LIVE (2026-12-24)
+
+The user said "Release the logos". Supersedes "not pushed, not merged, not deployed" in the own-logo section above.
+
+- PR https://github.com/jaymevsmith/gootier/pull/22, merged to `main` as `6d44e73`; the merge deployed by itself. The tab icons at https://gootier.biztek.io matched the released files about a minute later.
+- Not checked: the icon on a real phone. A browser may keep the old tab icon until its cache expires.
