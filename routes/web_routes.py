@@ -23,7 +23,7 @@ templates = install_filters(Jinja2Templates(directory="templates"))
 
 # Bump this string whenever the privacy or terms copy materially changes — it
 # renders on both pages and signals to users that the policy was revised.
-_LEGAL_LAST_UPDATED = "December 23, 2026"
+_LEGAL_LAST_UPDATED = "December 24, 2026"
 # The registered business name, exactly as on the documents given to Meta and Google.
 _OPERATOR = "Biztek.io"
 
