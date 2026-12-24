@@ -1366,3 +1366,15 @@ Branch `claude/tokens-only-billing-4ceba8` (built on `origin/main` `555c094`), P
 **Also live on 2026-12-19**, built in another repo:
 - The Backoffice MCP Server's `gootier_*` tools (jhome-mcp-server#138) call `/internal/mcp/*` with
   `MCP_SERVER_INTERNAL_KEY`. That pairing is checked: 422 with the key, 401 with a wrong one.
+
+## Own logo on the app (2026-12-23)
+
+Branch `feat/app-logo`, committed locally. **Not pushed, not merged, not deployed.**
+
+- The four files in `static/icons/` are now the Gootier logo (same names). Added `favicon.ico`, `favicon-32.png`,
+  `favicon-64.png`; the three base templates link them instead of the 192/512 app icons.
+- `static/sw.js` cache `gootier-v2` to `gootier-v3` (`/static/*` is cache-first).
+- The bar, sign-in and public-header wordmarks are text ("Gootier") and were left as they are.
+- Full suite: `python -m pytest -q`, 283 passed (Python 3.12 venv outside the repo; the Dockerfile uses 3.11).
+- Open: browser and phone install checks. Icon links carry no version query; an already installed home-screen
+  icon may keep the old picture until reinstalled.
