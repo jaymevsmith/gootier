@@ -17,9 +17,9 @@
 
     <h5>Who we are</h5>
     <p>
-      Gootier is a social-media scheduling and content-creation service operated by
-      <strong>Biztek.io</strong>.  When this policy uses "we", "us", or "our",
-      it means Biztek.io acting as the operator of Gootier
+      Gootier is a social-media planning and publishing app operated by
+      <strong>{{ operator }}</strong>.  When this policy uses "we", "us", or "our",
+      it means {{ operator }} acting as the operator of Gootier
       (<a href="https://gootier.biztek.io">gootier.biztek.io</a>).
     </p>
 
@@ -47,13 +47,14 @@
         and high-level outcomes (success / failure) — used to diagnose problems and meter usage.</li>
       <li><strong>Device + browser</strong> — IP address, user-agent, and PWA installation state
         (so we know whether to surface the install banner).</li>
-      <li><strong>Cookies</strong> — a session cookie for authentication, a CSRF cookie, and a
-        theme cookie (Aurora vs. light).  We do not use third-party advertising cookies.</li>
+      <li><strong>Cookies</strong> — a session cookie for authentication, a CSRF cookie, a
+        theme cookie (Aurora vs. light), and short-lived cookies that carry you through signing in and show
+        one-time messages.  We do not use third-party advertising cookies.</li>
     </ul>
 
     <h5>Information from third parties</h5>
-    <p>When you connect a social channel (Facebook, Instagram, X, LinkedIn, TikTok, YouTube),
-       the OAuth provider gives Gootier:</p>
+    <p>When you connect a social channel (Facebook, Instagram, LinkedIn, TikTok, YouTube),
+       you choose what to allow on that platform's own page, and it gives Gootier:</p>
     <ul>
       <li>An access token (so we can publish on your behalf), often with a refresh token.</li>
       <li>The page / account / channel ID you authorized us to post to.</li>
@@ -62,12 +63,36 @@
     </ul>
     <p>OAuth access tokens are encrypted at rest before being written to the database.  You can
        revoke our access at any time from the <a href="/connections">Connections</a> page or
-       from the provider's own settings, and the corresponding token row is deleted from our
-       store.</p>
+       from the provider's own settings. When you disconnect, we delete the access token straight
+       away and ask the platform to cancel it where it offers a way to.</p>
+
+    <h5>What each platform lets us do</h5>
+    <ul>
+      <li><strong>Facebook</strong>: list the Pages you manage, including Pages held in a business portfolio, and
+        publish the posts you create to the Pages you pick.</li>
+      <li><strong>Instagram</strong>: read the name and ID of the professional account linked to your Page, and
+        publish the pictures and Reels you create.</li>
+      <li><strong>LinkedIn</strong>: read your name and email, and publish the posts you create to your profile.</li>
+      <li><strong>YouTube</strong>: read your channel's name and ID and the statistics of videos you published with Gootier, and
+        upload the videos you choose.</li>
+      <li><strong>TikTok</strong>: read your display name and picture, and send or publish the videos and pictures you choose.</li>
+    </ul>
+    <p>We use this access only to do what you ask in Gootier. We do not sell it, use it for advertising, or use it to
+       train AI models, and people at our company do not read it except to fix a problem you report, for security, or when the law requires it.</p>
+
+    <h5>YouTube</h5>
+    <p>Gootier uses YouTube API Services. By connecting a YouTube channel you also agree to the
+       <a href="https://www.youtube.com/t/terms" rel="noopener">YouTube Terms of Service</a>, and Google handles your data under the
+       <a href="http://www.google.com/policies/privacy" rel="noopener">Google Privacy Policy</a>.</p>
+    <p>Gootier's use of information received from Google APIs follows the
+       <a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener">Google API Services User Data Policy</a>,
+       including the Limited Use requirements. You can also remove access in your
+       <a href="https://security.google.com/settings/security/permissions" rel="noopener">Google security settings</a>.
+       We delete stored YouTube data within 7 days of you disconnecting.</p>
 
     <h5>How we use your information</h5>
     <ul>
-      <li>To provide the service — schedule and publish posts, send email blasts, render
+      <li>To run Gootier: schedule and publish posts, send email blasts, render
         videos in the studio, generate AI campaign drafts, deliver push notifications.</li>
       <li>To bill you and process credit purchases via Stripe.</li>
       <li>To send transactional emails (account confirmation, password reset, scheduled-post
@@ -88,7 +113,7 @@
       <li><strong>fal.ai</strong> — image, video, music, and TTS generation.  Generated assets
         are stored on fal's CDN and are linked from our database.</li>
       <li><strong>Social platforms</strong> — when you publish a post, its content is sent to
-        the platform you authorized (Facebook, Instagram, X, LinkedIn, TikTok, YouTube).</li>
+        the platform you authorized (Facebook, Instagram, LinkedIn, TikTok, YouTube).</li>
       <li><strong>SMTP provider</strong> — outgoing email delivery for blasts and transactional mail.</li>
       <li><strong>Legal compliance</strong> — we may disclose information if required by valid
         legal process or to protect rights, property, or safety.</li>
@@ -101,8 +126,9 @@
       <li>Audit / action logs — up to 18 months for security and abuse investigation.</li>
       <li>Billing records — as long as required by tax and accounting law.</li>
     </ul>
-    <p>When you delete your account, we delete or anonymize the above within 30 days, except
-       where retention is required by law.</p>
+    <p>You can delete your account yourself from your profile. We remove your profile, connected accounts,
+       posts and uploads straight away, except records the law requires us to keep. See
+       <a href="/data-deletion">how to delete your data</a>.</p>
 
     <h5>Your rights</h5>
     <p>Depending on where you live, you may have the right to access, correct, export, or

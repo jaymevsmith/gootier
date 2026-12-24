@@ -17,6 +17,7 @@ import httpx
 from fastapi.responses import RedirectResponse
 
 from services.flash import set_flash
+from services.next_page import remember
 
 logger = logging.getLogger("gootier.connect")
 
@@ -46,6 +47,8 @@ def problem_redirect(platform: str, reason: str) -> RedirectResponse:
     url = "/login" if reason == "signed_out" else f"/connections?connect={platform}"
     response = RedirectResponse(url=url, status_code=303)
     response.headers["Cache-Control"] = "no-store"
+    if reason == "signed_out":
+        remember(response, f"/connections?connect={platform}")
     set_flash(response, "error", MESSAGES[reason].format(label=label))
     return response
 

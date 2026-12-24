@@ -129,6 +129,19 @@
     </div>
   </div>
 </div>
+
+<div class="card-x mt-4">
+  <div class="card-x-header"><h6>Delete my account</h6></div>
+  <div class="card-x-body">
+    <p>This removes your profile, connected accounts, posts, uploads and drafts straight away. It cannot be undone.</p>
+    <form method="post" action="/profile/delete">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="form-label" for="delete-confirm">Type DELETE to confirm</label>
+      <input class="form-control mb-3" id="delete-confirm" name="confirm" autocomplete="off" required pattern="DELETE">
+      <button type="submit" class="btn btn-danger">Delete my account</button>
+    </form>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}

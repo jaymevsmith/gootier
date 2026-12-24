@@ -1158,3 +1158,21 @@ body[data-theme="light"] .tok-badge[data-state="zero"] { color: #a11d14; }
   .tok-badge { transition: none; }
   .tok-badge.tok-badge-pulse { transform: none; }
 }
+
+/* Public pages: the header never scrolls away. */
+.public-header { position: sticky; top: 0; z-index: 100; background: var(--g-bg-1); }
+
+/* Public homepage. */
+.home-hero { padding: 3rem 0 2rem; max-width: 44rem; }
+.home-hero h1 { font-size: clamp(2.1rem, 5vw, 3.4rem); line-height: 1.08; letter-spacing: -.02em; text-wrap: balance; }
+.home-lede { font-size: 1.25rem; line-height: 1.6; color: var(--g-text-2); margin: 1rem 0 1.75rem; }
+.home-actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+.home-section { padding: 2rem 0; font-size: 1.0625rem; line-height: 1.65; }
+.home-steps { list-style: none; padding: 0; margin: 1.25rem 0 0; display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem 2.5rem; }
+.home-steps h3 { font-size: 1.2rem; }
+.home-platforms > div { display: grid; grid-template-columns: 9rem 1fr; gap: 1rem; padding: .85rem 0; border-top: 1px solid var(--g-border-soft); }
+.home-platforms dd { margin: 0; }
+@media (max-width: 720px) {
+  .home-steps { grid-template-columns: 1fr; }
+  .home-platforms > div { grid-template-columns: 1fr; gap: .15rem; }
+}

@@ -1,0 +1,37 @@
+{% extends "public_base.html" %}
+{% block title %}Gootier &middot; Plan and publish to all your social channels{% endblock %}
+
+{% block page_header %}
+<section class="home-hero">
+  <h1>Write it once. Publish it everywhere you are.</h1>
+  <p class="home-lede">Gootier plans, schedules and publishes your posts to Facebook, Instagram, LinkedIn, YouTube and TikTok, then tells you how each one went.</p>
+  <div class="home-actions">
+    <a class="btn tj-grad-btn" href="/signup">Create your account</a>
+    <a class="btn btn-soft" href="/login">Sign in</a>
+  </div>
+</section>
+{% endblock %}
+
+{% block content %}
+<section class="home-section">
+  <h2>How it works</h2>
+  <ol class="home-steps">
+    <li><h3>Connect your accounts</h3><p>Sign in on each platform's own page and choose what Gootier may post to. We never see your password.</p></li>
+    <li><h3>Add your picture or video</h3><p>Upload it, write your caption, and pick the channels it should go to.</p></li>
+    <li><h3>Post now, or pick a time</h3><p>Schedule a single post or a whole campaign and see it all on one calendar.</p></li>
+    <li><h3>See what happened</h3><p>Every channel reports back with a link to the live post, or the reason it did not go out.</p></li>
+  </ol>
+</section>
+
+<section class="home-section">
+  <h2>What Gootier does with each account</h2>
+  <dl class="home-platforms">
+    <div><dt>Facebook</dt><dd>Publishes posts, pictures and videos to the Pages you choose.</dd></div>
+    <div><dt>Instagram</dt><dd>Publishes pictures and Reels to your professional account.</dd></div>
+    <div><dt>LinkedIn</dt><dd>Publishes posts, pictures and videos to your profile.</dd></div>
+    <div><dt>YouTube</dt><dd>Uploads your videos with the title, visibility and audience you set.</dd></div>
+    <div><dt>TikTok</dt><dd>Sends your video or picture to TikTok, where you finish and post it.</dd></div>
+  </dl>
+  <p>You can disconnect any account at any time, and Gootier forgets its access straight away. Read the <a href="/privacy">Privacy Policy</a>, the <a href="/terms">Terms</a>, and <a href="/data-deletion">how to delete your data</a>.</p>
+</section>
+{% endblock %}
