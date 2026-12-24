@@ -1438,3 +1438,37 @@ The user said "Release the logos". Supersedes "not pushed, not merged, not deplo
 
 - PR https://github.com/jaymevsmith/gootier/pull/22, merged to `main` as `6d44e73`; the merge deployed by itself. The tab icons at https://gootier.biztek.io matched the released files about a minute later.
 - Not checked: the icon on a real phone. A browser may keep the old tab icon until its cache expires.
+
+## Social connection repair: LIVE (2026-12-24)
+
+The user approved the plan (D1 to D7 and D9; D8 is Biztek.io), then said yes to putting this first part live.
+Supersedes "Open: approval of D1 to D7 and D9" above.
+
+- PR https://github.com/jaymevsmith/gootier/pull/24, tested head `593dc4f`, merged to `main` as `efa9dfb`. The merge deployed by
+  itself: Railway deployment `e85c9a42-70e0-455d-91cb-68b81addc7a4`, live about 50 seconds later. No schema change; rollback is a revert.
+- Tests ran on the Mac, on a fresh clone of `593dc4f`: `python -m pytest -q`, 343 passed.
+- **Checked live:** callbacks on `gootier.jhomeautomation.com` (LinkedIn, TikTok, Meta, YouTube, Google) answer 302 to the same path
+  on `gootier.biztek.io`, with `no-store` seen on LinkedIn's; Google sign-in start sets its browser cookie and a callback without it
+  gets 400; in the container the `httpx` logger is at WARNING; no errors in the startup logs.
+- **Not checked:** a real connection or a real post on any platform.
+- Read-only count in production: 3 connections, all active, 0 disconnected ones still holding a token. The one-off cleanup of old
+  disconnected accounts is not needed.
+
+Recheck the forwarding:
+
+```bash
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' 'https://gootier.jhomeautomation.com/oauth/linkedin/callback?code=x&state=y'
+```
+
+**Security register:** SEC-0241 (platform URLs, with Meta's app secret, could reach the logs: fixed, stays open until the secret is
+reset), SEC-0242 (Google sign-in state: resolved), SEC-0243 (Google sign-in links to an unverified password account: open),
+SEC-0244 (production mode off, so cookies lack Secure: open).
+
+**Open, owner:** sign in with Google, reconnect LinkedIn and publish one line of text (gate for the publishing build); reset the Meta
+app secret; set `ENV=production` in Railway and redeploy (the signing key in use is not the default, so the startup guard will
+not stop it); the other Phase 0 settings; the exact legal company name.
+
+**Next:** PR 25 (public pages, account deletion) and the uploads PR, each needing its own yes before merging.
+
+**Trap:** any push to `main` deploys production, documents included. This entry travels on `docs/social-connect-repair-live` and
+is meant to land with PR 25.
