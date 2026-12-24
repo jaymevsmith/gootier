@@ -1,4 +1,4 @@
-"""Shared pytest fixtures: an isolated in-memory SQLite database.
+"""Shared pytest fixtures: an isolated throwaway SQLite database.
 
 Isolation here has to cover two separate ways request-handling code reaches
 the database, because covering only the first one is what made
@@ -23,13 +23,19 @@ developer happened to have a `./gootier.db` file lying around:
 rebinding it here reaches every module that did `from database import
 SessionLocal` at import time.
 """
+import dotenv
 import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+
+# main.py calls load_dotenv(), which walks up the directory tree. From a git
+# worktree it finds the main checkout's .env, so importing the app would put
+# real keys (SMTP included) into the tests.
+dotenv.load_dotenv = lambda *a, **kw: False
 
 import database
 from database import Base, get_db
@@ -39,19 +45,22 @@ from services.csrf import CSRFCookieMiddleware
 
 
 @pytest.fixture
-def test_engine():
-    """One in-memory SQLite database per test, with the full schema created.
+def test_engine(tmp_path):
+    """One throwaway SQLite database per test, with the full schema created.
 
-    `StaticPool` + `check_same_thread=False` keep every connection pointed at
-    the same in-memory database, so the request session, the `db` fixture and
-    any `SessionLocal()` opened deep inside the code under test all see the
-    same rows (and so TestClient's worker thread can use it).
+    A file, not `:memory:`, so every session gets its own connection the way it
+    does on Postgres. In-memory SQLite needs one shared connection, and there any
+    second session (get_env() opens one, and so does saving an encrypted token)
+    rolls back the first one's uncommitted rows when it closes. WAL lets those
+    sessions read while another is mid-write.
     """
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}", connect_args={"check_same_thread": False})
+
+    @event.listens_for(engine, "connect")
+    def _pragmas(conn, _record):
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=OFF")
+
     Base.metadata.create_all(bind=engine)
     try:
         yield engine

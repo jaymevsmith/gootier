@@ -115,7 +115,7 @@ def test_provider_failure_never_shows_provider_text(web, provider, platform):
 def _google(items):
     def answer(request):
         if "token" in request.url.path:
-            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600})
+            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600, "scope": oauth_routes.YT_SCOPES})
         return httpx.Response(200, json={"items": items})
     return answer
 

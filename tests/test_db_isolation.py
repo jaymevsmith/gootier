@@ -21,7 +21,7 @@ def test_session_local_is_bound_to_the_test_database():
     """Nothing opened via `SessionLocal()` may reach `./gootier.db`."""
     bind = database.SessionLocal.kw.get("bind")
     assert bind is not None
-    assert bind.url.database == ":memory:", (
+    assert bind.url.database.endswith("test.db"), (
         f"SessionLocal is bound to {bind.url!r} — tests would read the "
         "developer's real database"
     )

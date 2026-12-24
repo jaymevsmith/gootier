@@ -1,10 +1,12 @@
 import json
+import time
 from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, ForeignKey, Integer, String, Text, inspect, text,
+    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, inspect, text,
 )
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import relationship
 
 from database import Base, engine
@@ -110,6 +112,12 @@ class SocialConnection(Base):
     expires_at = Column(DateTime, nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    status = Column(String, nullable=False, default="active", server_default="active")
+    status_reason = Column(String, nullable=True)
+    scopes = Column(Text, nullable=True)
+    refresh_expires_at = Column(DateTime, nullable=True)
+    provider_user_id = Column(String, nullable=True, index=True)
+    expiry_notice_at = Column(DateTime, nullable=True)
 
     user = relationship("User", backref="social_connections")
 
@@ -231,6 +239,51 @@ class MediaJob(Base):
     user = relationship("User", backref="media_jobs")
 
 
+class MediaFile(Base):
+    """A customer's picture or video, kept in Gootier's own storage and served
+    from /media/<public_token>.<ext> so every platform can fetch it."""
+    __tablename__ = "media_files"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    public_token = Column(String, unique=True, nullable=False, index=True)
+    storage_key = Column(String, nullable=False)
+    kind = Column(String, nullable=False)          # image | video
+    mime_type = Column(String, nullable=False)
+    ext = Column(String, nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    width = Column(Integer, nullable=True)
+    height = Column(Integer, nullable=True)
+    duration_seconds = Column(Float, nullable=True)
+    source = Column(String, nullable=False)        # upload | link | assistant | generated
+    name = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    deleted_at = Column(DateTime, nullable=True)
+
+
+class MediaUploadLink(Base):
+    """One-file upload link handed to an AI assistant. Hash only."""
+    __tablename__ = "media_upload_links"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    token_hash = Column(String, unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    media_file_id = Column(Integer, ForeignKey("media_files.id"), nullable=True)
+
+
+class DataDeletionRequest(Base):
+    __tablename__ = "data_deletion_requests"
+
+    id = Column(Integer, primary_key=True)
+    code = Column(String, unique=True, nullable=False, index=True)
+    source = Column(String, nullable=False)        # facebook
+    connections_deleted = Column(Integer, nullable=False, default=0)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class EnvConfig(Base):
     """Runtime env-var overrides editable from the admin panel.
 
@@ -316,6 +369,11 @@ KNOWN_ENV_KEYS = [
     ("GOOTIER_HANDOFF_KEY",       "auth",   True,  False, "Shared secret Gootier presents to the Gootier MCP's /internal/handoff. Empty = the link is hidden."),
     ("BACKOFFICE_BILLING_URL",    "billing", False, False, "Backoffice token purchase page, sent as purchase_url to MCP callers linked to the Backoffice."),
 
+    ("META_LOGIN_CONFIG_ID",   "social",  False, False, "Facebook Login for Business configuration ID. When set, it replaces the permission list in the sign-in link."),
+    ("TIKTOK_SCOPES",          "social",  False, False, "TikTok permissions to ask for. Default user.info.basic,video.upload. Add video.publish only after TikTok approves it."),
+    ("MEDIA_BUCKET",           "core",    False, False, "Private S3 bucket for customers' pictures and videos."),
+    ("MEDIA_BUCKET_REGION",    "core",    False, False, "Region of MEDIA_BUCKET. Default us-east-1."),
+
     ("FAL_API_KEY",            "ai",      True,  False, "fal.ai API key powering image + video generation."),
 ]
 
@@ -356,6 +414,19 @@ def _upgrade_users(conn):
 
 def _upgrade_social_connections(conn):
     _safe_add_column(conn, "social_connections", "refresh_token", "TEXT")
+    _safe_add_column(conn, "social_connections", "status", "VARCHAR NOT NULL DEFAULT 'active'")
+    _safe_add_column(conn, "social_connections", "status_reason", "VARCHAR")
+    _safe_add_column(conn, "social_connections", "scopes", "TEXT")
+    _safe_add_column(conn, "social_connections", "refresh_expires_at", "TIMESTAMP")
+    _safe_add_column(conn, "social_connections", "provider_user_id", "VARCHAR")
+    _safe_add_column(conn, "social_connections", "expiry_notice_at", "TIMESTAMP")
+    # create_all never adds an index to a table that already exists.
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_social_connections_provider_user_id "
+                      "ON social_connections (provider_user_id)"))
+    # LinkedIn tokens last 60 days and older rows recorded no expiry.
+    conn.execute(text(
+        "UPDATE social_connections SET status='needs_reconnect', status_reason='expired' "
+        "WHERE platform='linkedin' AND expires_at IS NULL AND status='active' AND is_active"))
 
 
 def _upgrade_media(conn):
@@ -445,6 +516,19 @@ def _seed_role_configs(db) -> None:
             continue
 
 
+def _create_tables() -> None:
+    """create_all looks first and creates second, so two workers starting on a
+    deploy that adds a table can both try. The loser looks again and finds it."""
+    for attempt in range(5):
+        try:
+            Base.metadata.create_all(bind=engine)
+            return
+        except (IntegrityError, ProgrammingError):
+            if attempt == 4:
+                raise
+            time.sleep(0.5)
+
+
 def init_db() -> None:
     """Race-safe migrations + seeds.
 
@@ -461,7 +545,7 @@ def init_db() -> None:
         continues — the row exists, which is the post-condition we wanted.
     """
     print("[init_db] starting", flush=True)
-    Base.metadata.create_all(bind=engine)
+    _create_tables()
     print("[init_db] create_all done", flush=True)
     with engine.begin() as conn:
         _upgrade_users(conn)

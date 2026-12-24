@@ -43,3 +43,6 @@ Dockerfile
 # Optional: keep README in the image so `docker run ... --entrypoint cat /app/README.md` works
 # (commented out — leave it in)
 # README.md
+
+# Customers' media when running without a bucket
+.media/
