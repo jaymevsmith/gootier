@@ -145,7 +145,8 @@
 <div class="card-x" style="border-color: rgba(239,68,68,.35);">
   <div class="card-x-header"><h6>Delete my account</h6></div>
   <div class="card-x-body">
-    <p>This removes your profile, connected accounts, posts, uploads and drafts straight away. It cannot be undone.</p>
+    <p>This removes your profile, connected accounts, posts, uploads and drafts straight away. It cannot be undone.
+  Files made with, or added to, the AI media tools may remain on that provider's servers.</p>
     <form method="post" action="/profile/delete">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label class="form-label" for="delete-confirm">Type DELETE to confirm</label>
