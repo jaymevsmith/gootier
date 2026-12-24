@@ -1,6 +1,6 @@
 # Social connections, customer-ready: design
 
-Date: 2026-12-23. Status: **awaiting the user's approval**. Nothing here is built.
+Date: 2026-12-23. Status: **approved by the user on 2026-12-24**, with D1 to D9 as recommended. The build is in progress on `fix/social-connect-repair`.
 Plan: `docs/superpowers/plans/2026-12-23-social-connections-customer-ready-plan.md`.
 Submission pack: `docs/oauth-approvals.md`.
 

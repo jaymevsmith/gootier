@@ -10,7 +10,11 @@
 
 ---
 
-**Status: waiting for the user's approval of [the spec](../specs/2026-12-23-social-connections-customer-ready-design.md) and decisions D1 to D9 (D8 is answered: Biztek.io). Do not start before that.**
+**Status: approved by the user on 2026-12-24 ("Approve as recommended"): [the spec](../specs/2026-12-23-social-connections-customer-ready-design.md) and decisions D1 to D9 as
+recommended. D8 is Biztek.io; its exact legal name is still open. The approval covers the plan. Each merge still needs its own yes.**
+
+**Counts:** `main` gained tests after the patches were written (PRs 22 and 23), so full-suite totals below are about 6 higher now. All patches together on
+the build branch at `304ac72` gave 424 passed, 1 skipped.
 
 ## How this plan carries its code
 
