@@ -332,3 +332,22 @@ def test_deleting_the_account_deletes_the_files(db, files, tmp_path):
     assert len(stored()) == 1
     delete_account(db, ann)
     assert stored() == []
+
+
+def test_a_waiting_post_keeps_its_file_after_the_site_address_changes(test_engine, db, files):
+    ann = person(db)
+    with browser(test_engine, ann) as site:
+        kept = upload(site, files / "wide.png").json()
+        db.add(SocialPost(user_id=ann.id, content="hi", connection_ids="1", status="pending",
+                          image_url=kept["url"].replace("gootier.biztek.io", "old.example.com")))
+        db.commit()
+        assert site.delete(f"/api/media/files/{kept['id']}").status_code == 409
+
+
+def test_a_broken_upload_form_on_a_link_is_a_page_not_raw_data(test_engine, db):
+    _, url = media_library.new_upload_link(db, person(db))
+    with browser(test_engine) as site:
+        r = site.post("/u/" + url.rsplit("/u/", 1)[1], content=b"junk",
+                      headers={"content-type": "multipart/form-data"})
+    assert r.status_code == 400
+    assert r.headers["content-type"].startswith("text/html")

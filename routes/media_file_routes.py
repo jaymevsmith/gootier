@@ -13,6 +13,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUpload
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from auth import get_current_user
 from database import get_db
@@ -110,9 +111,10 @@ def remove_media(media_id: int, request: Request, user: User = Depends(get_curre
                                        MediaFile.deleted_at.is_(None)).first()
     if not media:
         raise HTTPException(status_code=404, detail="File not found")
-    url = public_url(media, db)
+    name = f"/media/{media.public_token}.{media.ext}"     # not the whole address: APP_URL can change
     waiting = db.query(SocialPost).filter(SocialPost.user_id == user.id, SocialPost.status.in_(("pending", "publishing")),
-                                          (SocialPost.image_url == url) | (SocialPost.video_url == url)).count()
+                                          SocialPost.image_url.endswith(name, autoescape=True)
+                                          | SocialPost.video_url.endswith(name, autoescape=True)).count()
     if waiting:
         raise HTTPException(status_code=409, detail="A scheduled post uses this file. Cancel the post first.")
     try:
@@ -183,7 +185,7 @@ async def upload_link_submit(token: str, request: Request, db: Session = Depends
     db.commit()                             # no database connection held while a big file arrives
     try:
         file = await _incoming(request)
-    except HTTPException as exc:            # a sentence on the page, not raw JSON
+    except StarletteHTTPException as exc:            # a sentence on the page, not raw JSON
         return _upload_page(request, exc.status_code, state="ready", problem=exc.detail)
     link, owner = _open_link(db, token)
     if not link or not take_upload_link(db, link):
