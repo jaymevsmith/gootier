@@ -21,7 +21,7 @@
     {% if return_to %}<a href="{{ return_to }}">Back to where you were</a>{% endif %}
   </div>
 {% elif request.query_params.get('credits_cancelled') %}
-  <div class="alert alert-secondary">Credit purchase cancelled. No charge was made.</div>
+  <div class="alert alert-secondary">Token purchase cancelled. No charge was made.</div>
 {% endif %}
 
 <div class="card-x mb-4">

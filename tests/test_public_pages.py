@@ -274,3 +274,38 @@ def test_legal_pages_drop_what_is_not_built_and_say_what_stays_with_the_media_pr
     sign_in(site, person(db, "ann"))
     for path in ("/privacy", "/data-deletion", "/profile"):
         assert "may remain on that provider's servers" in " ".join(site.get(path).text.split()), path
+
+
+def test_billing_wording_is_tokens_only(site):
+    terms = " ".join(site.get("/terms").text.split())
+    for wanted in ("Tokens and refunds", "one-time payment through Stripe", "do not renew automatically",
+                   "If an AI job fails, you are not charged for it",
+                   "charged only for the recipients it was sent to",
+                   "non-refundable except where required by law or where we explicitly grant a refund"):
+        assert wanted in terms
+    for path in ("/terms", "/privacy"):
+        page = site.get(path).text.lower()
+        assert not re.search(r"subscri|credit", page), path
+        assert "December 24, 2026".lower() in page, path
+    signup = site.get("/signup").text
+    assert "Free to start. No card needed." in signup
+    assert "14 days" not in signup and "Cancel anytime" not in signup
+
+
+def test_a_video_plan_that_cannot_be_used_is_not_charged(site, db, monkeypatch):
+    from services import ai_generator, token_wallet
+    ann = person(db, "ann")
+    clip = MediaJob(user_id=ann.id, kind="video", model_key="m", model_endpoint="e", prompt="p",
+                    status="done", result_url="https://example.com/a.mp4")
+    db.add(clip)
+    db.commit()
+    charged = []
+    monkeypatch.setattr(token_wallet, "require_tokens", lambda *a, **k: None)
+    monkeypatch.setattr(token_wallet, "debit_after_success", lambda *a, **k: charged.append(k))
+    monkeypatch.setattr(ai_generator, "plan_video_compose", lambda **k: {
+        "text_overlays": [{"clip_index": "first", "text": "hi"}],
+        "_usage": {"input_tokens": 1, "output_tokens": 1}})
+    sign_in(site, ann)
+    with pytest.raises(ValueError):
+        site.post("/api/media/jobs/compose/ai-plan", json={"source_job_ids": [clip.id], "brief": "a brief"})
+    assert charged == []
