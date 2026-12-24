@@ -54,7 +54,7 @@ async def delete_my_account(
 ):
     if not user:                        # the session ran out while the page was open
         return RedirectResponse(url="/login", status_code=303)
-    back = RedirectResponse(url="/profile", status_code=303)
+    back = RedirectResponse(url="/profile?tab=delete", status_code=303)
     if confirm.strip() != "DELETE":
         set_flash(back, "error", "Type DELETE to confirm. Nothing was deleted.")
         return back

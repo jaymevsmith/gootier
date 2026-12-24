@@ -104,7 +104,7 @@ def test_deleting_an_account_removes_only_that_customer(site, db):
     fill(db, ann)
     fill(db, bob)
     sign_in(site, ann)
-    assert delete(site, "delete").headers["location"] == "/profile"
+    assert delete(site, "delete").headers["location"] == "/profile?tab=delete"
     assert db.query(User).count() == 2
     assert delete(site, "DELETE").headers["location"] == "/"
     db.expire_all()

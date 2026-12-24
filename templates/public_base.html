@@ -24,22 +24,26 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/static/icons/favicon-64.png">
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 </head>
-<body data-theme="{{ 'aurora' if request.cookies.get('gootier_theme') == 'aurora' else 'light' }}">
+<body class="public-page" data-theme="{{ 'aurora' if request.cookies.get('gootier_theme') == 'aurora' else 'light' }}">
+
+<a href="#main-content" class="skip-link">Skip to main content</a>
 
 <header class="public-header">
-  <a href="/" class="public-brand">Gootier</a>
-  <nav class="public-nav" aria-label="Public navigation">
-    <a href="/privacy" {% if request.url.path == '/privacy' %}aria-current="page"{% endif %}>Privacy</a>
-    <a href="/terms"   {% if request.url.path == '/terms'   %}aria-current="page"{% endif %}>Terms</a>
-    {% if user %}
-      <a href="/dashboard" class="btn tj-grad-btn btn-sm">Dashboard</a>
-    {% else %}
-      <a href="/login" class="btn tj-grad-btn btn-sm">Sign in</a>
-    {% endif %}
-  </nav>
+  <div class="public-header-inner">
+    <a href="/" class="public-brand"><img src="/static/icons/icon-192.png" alt="" width="32" height="32">Gootier</a>
+    <nav class="public-nav" aria-label="Public navigation">
+      <a href="/privacy" {% if request.url.path == '/privacy' %}aria-current="page"{% endif %}>Privacy</a>
+      <a href="/terms"   {% if request.url.path == '/terms'   %}aria-current="page"{% endif %}>Terms</a>
+      {% if user %}
+        <a href="/dashboard" class="btn tj-grad-btn">Dashboard</a>
+      {% else %}
+        <a href="/login" class="btn tj-grad-btn">Sign in</a>
+      {% endif %}
+    </nav>
+  </div>
 </header>
 
-<main class="public-main" id="main-content">
+<main class="public-main" id="main-content" tabindex="-1">
   <header class="page-header">{% block page_header %}{% endblock %}</header>
   <div class="page-content">{% block content %}{% endblock %}</div>
 </main>
@@ -54,6 +58,17 @@
     <a href="/data-deletion">Delete your data</a>
   </div>
 </footer>
+
+{% set p = request.url.path %}
+<nav id="g-mobile-nav" aria-label="Mobile navigation">
+  {% for href, icon, label in [('/', 'fa-house', 'Home'), ('/privacy', 'fa-lock', 'Privacy'),
+                               ('/terms', 'fa-file-lines', 'Terms'), ('/data-deletion', 'fa-trash-can', 'Your data'),
+                               ('/dashboard', 'fa-gauge-high', 'Dashboard') if user else ('/login', 'fa-right-to-bracket', 'Sign in')] %}
+  <a href="{{ href }}" class="g-mobile-tab{{ ' active' if p == href }}"{% if p == href %} aria-current="page"{% endif %}>
+    <i class="fas {{ icon }}" aria-hidden="true"></i><span>{{ label }}</span>
+  </a>
+  {% endfor %}
+</nav>
 
 <script>
   if ('serviceWorker' in navigator) {
