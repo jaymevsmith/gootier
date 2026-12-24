@@ -48,13 +48,14 @@ N3, N9 and N10 are settings the owner can fix in minutes. N1 is a few lines of c
 | 1. `datetime` NameError | **Confirmed.** `datetime` is not in the module or the function. Fixing the redirect alone would expose this next. |
 | 1. Google app status | Unknown (console). Testing means 100 named users and connections that die after 7 days. |
 | 2. TikTok pulls from a domain that is not ours | **Confirmed; it can never work.** The domain must be ours, and redirects are refused. |
+| 2. TikTok app (console) | **New, and it blocks everything else.** Production Gootier uses the key of an empty draft app that was never submitted. A filled-in sandbox exists under another key. |
 | 2. No TikTok expiry or refresh | **Confirmed, worse than thought.** Current docs say 2-hour access tokens and 180-day refresh tokens that rotate on every use. |
 | 2. Inbox request | **New.** The inbox endpoint accepts only `source_info`. The caption and privacy we send are not part of it, so the customer's caption never arrives. |
 | 3. Graph v19.0 expired | **Confirmed.** Expired 2026-05-21. Calls are silently served as v21.0, which retires 2027-01-21. Current is v27.0. |
 | 3. Page token lifetime | **Confirmed problem.** Without the long-lived exchange, Page tokens die within hours. With it they carry no expiry date. |
 | 3. Business portfolio pages | **Confirmed.** `/me/accounts` leaves them out unless `business_management` is granted. |
-| 3. "App not active" | Unknown (console). The usual cause is an unpublished app used by someone with no role on it. |
-| 3. Tech Provider access verification | **Wrong now.** Meta announced its retirement on 2026-10-09. Business Verification and App Review remain. |
+| 3. "App not active" | **Explained.** The Meta app is Unpublished, so only people with a role on it can connect. Publishing alone will not fix it: App Review comes first. |
+| 3. Tech Provider access verification | **Partly wrong now.** Meta announced on 2026-10-09 that the Access Verification form goes away. The console still requires "Become a Tech Provider", and Business Verification and App Review remain. None is started. |
 | 3. Reels publish even if not processed | **Confirmed.** The loop falls through to `media_publish` on timeout or error. |
 | 3. Instagram Login | Workable, no Page needed, but one Meta app can use Facebook Login **or** Instagram Login, not both. Deferred. |
 | 4. LinkedIn drops images; no expiry | **Confirmed.** Tokens last 60 days. By date, all three connections have expired. |
@@ -62,6 +63,18 @@ N3, N9 and N10 are settings the owner can fix in minutes. N1 is a few lines of c
 | 6. Raw JSON errors | **Confirmed** on all four callbacks. |
 | 7. Old host | **Confirmed**; it is the cause of N1. |
 | 8. AI key invalid | **Still invalid** (401 today). AI drafts fail in the app and through MCP. |
+
+### Meta and TikTok consoles
+
+Read on 2026-12-23 by another session, changing nothing. Details are in the submission pack. They affect the design in three ways:
+
+1. **Meta sign-in uses a configuration.** The app has Facebook Login for Business. Meta still accepts a plain permission list with
+   user tokens but recommends a configuration. The code supports both: the owner creates one with a **user** access token and
+   sets `META_LOGIN_CONFIG_ID`.
+2. **TikTok is tested on the live site with the sandbox key**, then switched back after approval. The video must show the
+   live domain, no TikTok connection exists to break, and customers cannot see TikTok until it is opened.
+3. **The company on every form is Biztek.io**, as the user answered on 2026-12-23. The Meta portfolio still says "Jhome Automation
+   Consultant LLC" and must be corrected before verification.
 
 ## Approaches considered
 
@@ -297,7 +310,8 @@ Google 10 days to several months; TikTok review several days to two weeks, with 
 | D5 | Offer Instagram without a Facebook Page? | **Not now.** It needs a second Meta app and review. |
 | D6 | LinkedIn Company Pages? | **Later**, as its own project: separate app and vetting. |
 | D7 | Open platforms one at a time? | **Yes**, LinkedIn first. Unapproved ones say "Coming soon". |
-| D8 | Which legal entity is the operator? "Biztek.io" is a placeholder in the Terms. | The registered name on the verification documents. **Blocks Meta and Google.** |
+| D8 | Which company runs Gootier? | **Answered 2026-12-23: Biztek.io.** Still open: **[OWNER TO FILL IN: exact name as printed on the registration, with any suffix such as LLC]**. It blocks Business Verification, not the build. |
+| D9 | Use the TikTok sandbox key on the live site while testing and recording? | **Yes.** A staging copy costs more and shows the wrong domain in the review video. |
 
 ## Prototype
 
@@ -308,8 +322,8 @@ tested**. The plan lists the live checks that cover those.
 
 ## Not verified
 
-Console state for all four apps (app modes, enabled products, registered URIs except Google's, verification
-status); whether `support@biztek.io` receives mail; which account owns the Google verification record on
+Google and LinkedIn console state; in Meta, the "Required actions" item, permission access levels, roles and callback
+addresses; in TikTok, whether the sandbox allows Direct Post, its callback addresses, and whether Individual ownership matters; whether `support@biztek.io` receives mail; which account owns the Google verification record on
 `biztek.io`; and whether Page access held through a business also needs `ads_read` for Instagram (Meta's docs
 disagree; test it before submitting). Doc extracts came through a summarising reader, so the build must
 re-check exact field names against the linked pages.

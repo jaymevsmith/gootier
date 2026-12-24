@@ -4,8 +4,8 @@ Rewritten 2026-12-23 from each platform's current documentation. It replaces the
 wrong hosts, wrong LinkedIn rules and wrong TikTok behaviour.
 
 **How to read the claims.** Facts marked † come from secondary sources or could not be confirmed in official
-docs. Check them on the page itself when you submit. Nothing here was read from a developer console: what we
-do not know about your consoles is listed under [Console unknowns](#console-unknowns).
+docs. Check them on the page itself when you submit. What was seen in the Meta and TikTok consoles, and what is
+still unknown, is under [Console state](#console-state).
 
 **Do not submit before** PR 1 to PR 4 of
 [the plan](superpowers/plans/2026-12-23-social-connections-customer-ready-plan.md) are live and the platform
@@ -24,20 +24,25 @@ works end to end with your own account. Reviewers use the live app.
 An assistant can prepare every text and file below. These steps need you:
 
 1. Sign in to each console, and keep two-step sign-in on for those accounts.
-2. Give the **registered legal name**, address, phone and documents for Meta Business Verification. The name in
-   Gootier's Terms and Privacy page must match. This is decision D8 and it blocks Meta and Google.
-3. Accept each platform's developer terms.
-4. Prove the domain: add the DNS records Google and TikTok give you for `biztek.io` (managed in Route 53).
-5. Create or approve reviewer test accounts, and type their passwords into the review forms yourself.
-6. Connect your own real accounts, grant the permissions on camera, and post.
-7. Press Submit, and answer reviewer messages.
-8. Set new secrets directly in Railway or `/admin/env`. Never paste them in a chat or a file.
+2. Give the exact legal name, address, phone and documents for **Biztek.io**, the company to use on every form.
+   Legal name: **[OWNER TO FILL IN: exact name as printed on the registration, with any suffix such as LLC]**.
+   Gootier's Terms and Privacy pages must show the same name.
+3. In Meta Business settings, change the business portfolio from "Jhome Automation Consultant LLC" to Biztek.io's legal
+   details, **before** starting Business Verification. If Biztek.io is a separate company and not a new name for the
+   same one, do not rename it: ask first, because the app may have to move to another portfolio.
+4. Accept each platform's developer terms.
+5. Prove the domain: add the DNS records Google and TikTok give you for `biztek.io` (managed in Route 53).
+6. Create or approve reviewer test accounts, and type their passwords into the review forms yourself.
+7. Connect your own real accounts, grant the permissions on camera, and post.
+8. Press Submit, and answer reviewer messages.
+9. Set new secrets directly in Railway or `/admin/env`. Never paste them in a chat or a file.
 
 ## Shared facts to copy
 
 | Field | Value |
 |---|---|
 | App name | Gootier |
+| Company | Biztek.io. Legal name: **[OWNER TO FILL IN: exact name as printed on the registration, with any suffix such as LLC]** |
 | Website | `https://gootier.biztek.io/` |
 | Privacy policy | `https://gootier.biztek.io/privacy` |
 | Terms of service | `https://gootier.biztek.io/terms` |
@@ -100,19 +105,25 @@ One app covers both. Instagram accounts must be Business or Creator accounts lin
 
 ### Before App Review
 
-1. **Business Verification** in Meta Business settings, with the registered legal name. Start now: it needs no
-   code and takes the longest.
-2. App settings: icon 1024 x 1024, category, website, privacy policy, terms, app domain `gootier.biztek.io`.
-3. Data deletion callback: `https://gootier.biztek.io/oauth/facebook/data-deletion`.
+1. **Correct the business portfolio**, then start **Business Verification** with Biztek.io's legal details. It needs
+   no code and takes the longest.
+2. **Become a Tech Provider** from the app's dashboard. The dashboard requires it before App Review.
+3. App settings: change the display name from `gootier-oauth` to **Gootier**; icon 1024 x 1024; category; app domain
+   `gootier.biztek.io`; and the new privacy and terms addresses (after PR 2, when those pages exist).
+   Data deletion callback (after PR 3): `https://gootier.biztek.io/oauth/facebook/data-deletion`.
    Deauthorize callback: `https://gootier.biztek.io/oauth/facebook/deauthorize`.
-4. Add the callback address under Facebook Login. If the app uses Facebook Login for Business, create a
-   configuration with **User access token** and the permissions below, and set its id as `META_LOGIN_CONFIG_ID`.
-5. **Use every permission successfully at least once** within 30 days before submitting. Meta's counter can take
-   about two days to notice.
-6. Publish the app (switch out of Development). A published app without approved permissions still works only
-   for people with a role on it. "App not active" is the usual message when it is not published†.
+4. Add the callback address under Facebook Login for Business. Create a configuration with **User access token** and
+   the permissions below, and set its ID as `META_LOGIN_CONFIG_ID` in `/admin/env`. Do not choose a system-user token:
+   it needs a different sign-in. A plain permission list still works, but Meta recommends against it for this product.
+5. Finish **Test use cases** with an account that has a role on the app, and **use every permission successfully at least
+   once** within 30 days before submitting. Meta's counter can take about two days to notice. Posts made while the app
+   is unpublished may be visible only to people with a role on it†.
+6. Submit App Review. **Publish the app after it is approved**, which is the order Meta's guide gives. Publishing alone
+   does not let customers in: without the approvals, only people with a role can connect.
 
-The old **Access Verification** step for tech providers no longer exists: Meta retired it on 2026-10-09.
+On 2026-10-09 Meta announced that tech providers no longer need **Access Verification**. Becoming a Tech Provider,
+Business Verification and App Review all remain. If the dashboard still shows an Access Verification form, write down what
+it asks and bring it back: Meta's own pages disagree.
 
 ### Permissions and text to paste
 
@@ -223,10 +234,30 @@ only after it passes.
 
 1. App details: name Gootier, icon, category, description, website `https://gootier.biztek.io/`, terms, privacy.
    The website must be a full public page, not a sign-in page. The app name must not mention a social network.
-2. Products: **Login Kit** and **Content Posting API**, with Direct Post turned on.
+2. Products: **Login Kit** and **Content Posting API**, with Direct Post turned on. **Remove Share Kit**: Gootier does
+   not use it, and every product selected must be shown in the video.
 3. Verify the domain under URL properties with the DNS record. TikTok fetches files only from a verified domain,
    and refuses redirects. Gootier serves customer files from its own address for this reason.
-4. Make a **sandbox**, add your own TikTok account as a tester, and run the whole flow. Reviewers expect to see it.
+4. Use the existing **Gootier-Sandbox**. Add the scope `video.publish` and the callback address on `gootier.biztek.io`.
+   Your TikTok account must be one of its target users (10 at most).
+5. Test and record with the sandbox key, as described next.
+6. When the sandbox is right, **import its settings into the production draft**. The import replaces what is in the
+   draft. Check the name, links, products, scopes and callback address again, then submit.
+
+### Running the sandbox safely
+
+An app that has never been approved must be recorded in the sandbox, and the video must show the same domain as the
+website. So the live site uses the sandbox key while we test and record. This breaks nothing: the production key belongs to
+an empty draft, there are no TikTok connections, and customers see "Coming soon" because TikTok is not in `OPEN_PLATFORMS`.
+A staging copy would cost more and show the wrong address in the video.
+
+1. After PR 4 is live, the owner puts the sandbox client key and secret in `/admin/env`. Never in a chat or a file.
+2. Connect, test and record as an administrator. TikTok stays out of `OPEN_PLATFORMS`.
+   To record all three scopes, set `TIKTOK_SCOPES` to `user.info.basic,video.upload,video.publish` and connect again. Record
+   shot 3 first, then set `TIKTOK_POST_MODE` to `direct` for shot 4, and set it back to `inbox` straight afterwards.
+3. After approval, first disconnect TikTok in Gootier and cancel any waiting TikTok posts: sandbox connections do not
+   work with the production key. Then put the production key and secret back, and connect again.
+4. Post once with the production key. Only then add `tiktok` to `OPEN_PLATFORMS`.
 
 | Scope | How Gootier uses it (paste this) |
 |---|---|
@@ -243,9 +274,12 @@ a public product that any business can sign up for. Say so in the first sentence
 2. Sign in, Connections, Connect TikTok, TikTok's permission screen with all three scopes. Back, connected.
 3. Compose: upload a video, choose TikTok, publish. On a phone, the TikTok notification, the draft, the post.
    (`video.upload`)
-4. With Direct Post on in the sandbox: Approve for TikTok. Show the account name, the preview, the privacy list
+4. With Direct Post on in the sandbox (TikTok says the sandbox cannot post public videos, so choose "Only you"): Approve for TikTok. Show the account name, the preview, the privacy list
    with nothing chosen, the unticked comment, Duet and Stitch boxes, the commercial content choice, and the music
    confirmation. Approve, then show the post. (`video.publish`) Before the audit it is visible only to you.
+
+If the sandbox does not allow Direct Post at all, shot 4 cannot be recorded. Then submit `user.info.basic` and
+`video.upload` only, launch on inbox, and ask for `video.publish` in a second review.
 
 ### The Direct Post audit, after app review
 
@@ -262,26 +296,48 @@ team objects, Gootier stays on inbox and nothing breaks.
 
 ---
 
-## Console unknowns
+## Console state
 
-Nobody has opened the consoles for this work. Whoever signs in should write down:
+The Meta and TikTok consoles were read on 2026-12-23 by another session, without changing anything. Google and LinkedIn
+have not been opened.
+
+**Meta**, app `gootier-oauth`, ID `888233130264063` (the one production uses):
+
+| Seen | What it means |
+|---|---|
+| Unpublished | Only people with a role on the app can connect. This fits the "app not active" message. |
+| Use cases added: Pages, and Instagram messaging and content | Enough for our permissions. "Test use cases" is not done. |
+| Login product is Facebook Login for Business | Use a configuration, not a plain permission list. See section 2. |
+| "Become a Tech Provider" is required before App Review, and not started | An owner step, before App Review. |
+| Name `gootier-oauth`; no icon, category or app domain | Customers see that name on the consent screen. Change it to Gootier. |
+| Privacy, terms and deletion links on the old address; deletion points at `/privacy` | Replace all three with the addresses above. |
+| Business portfolio named "Jhome Automation Consultant LLC"; verification available, not started | Must say Biztek.io before verification starts. |
+
+**TikTok**, app `gootier`, ID `7652174604970313744`, owned by an Individual:
+
+| Seen | What it means |
+|---|---|
+| Production is an empty draft, never submitted: no products, scopes, icon, description or links | Production Gootier uses this draft's key, so TikTok connect very likely cannot work today, whatever our code does. |
+| `Gootier-Sandbox` is filled in: Login Kit, Content Posting API, Share Kit; `user.info.basic` and `video.upload`; one target user | This is where testing and recording happen. Its key is **not** the one Gootier uses. |
+
+### Still unknown
 
 | Console | Find out |
 |---|---|
-| Meta | Is the app Live or in Development? Which app type and use cases? Facebook Login or Facebook Login for Business? Is a business connected and verified? Which permissions have Advanced Access? Any warnings? Which callback addresses are registered? |
+| Meta | What the account-level "Required actions" item says (it would not open). Access level of each permission. Who has a role on the app. Registered callback addresses. |
+| TikTok | Whether Direct Post can be turned on in the sandbox. Its callback addresses. Whether the domain is verified. Whether Individual ownership has to become an organisation. |
 | Google | Testing or In production? Verification status? Are the YouTube scopes labelled sensitive or restricted? Is YouTube Data API v3 on, and what is the daily upload quota? Which account owns the domain's verification? |
 | LinkedIn | Are both products added? Which Page is the app linked to? Which callback addresses are registered? |
-| TikTok | App status? Which products and scopes? Is there a sandbox? Is any domain verified? Which callback addresses are registered? |
 
 Known already: Google accepts both old-host addresses and refuses both new ones (tested 2026-12-23).
 
 ## Order of work
 
-1. Today: start Meta Business Verification, and settle the legal name.
+1. Today: fill in the exact legal name, correct the Meta business portfolio, start Business Verification.
 2. After PR 1: LinkedIn callback added, switched and tested.
-3. After PR 2: Search Console, TikTok domain record, app details in all consoles.
-4. After PR 4: test each platform with your own account, record, submit Meta, Google and TikTok the same week.
-5. As each approval arrives: add the platform to `OPEN_PLATFORMS` in `/admin/env`. Customers see it at once.
+3. After PR 2: Search Console, TikTok domain record, app details in all consoles, Meta's Tech Provider step.
+4. After PR 4: switch to the TikTok sandbox key, test each platform with your own account, record, submit Meta, Google and TikTok the same week.
+5. As each approval arrives: publish the Meta app, or put TikTok's production key back. Then add the platform to `OPEN_PLATFORMS` in `/admin/env`. Customers see it at once.
 6. After TikTok's app review: the Direct Post audit.
 
 ## Sources
@@ -290,10 +346,13 @@ Known already: Google accepts both old-host addresses and refuses both new ones 
   [Pages API](https://developers.facebook.com/docs/pages-api),
   [Instagram publishing](https://developers.facebook.com/docs/instagram-platform/content-publishing),
   [data deletion callback](https://developers.facebook.com/docs/development/create-an-app/app-dashboard/data-deletion-callback),
+  [Facebook Login for Business](https://developers.facebook.com/docs/facebook-login/facebook-login-for-business),
+  [app modes](https://developers.facebook.com/docs/development/build-and-test/app-modes),
   [Access Verification retired](https://developers.facebook.com/blog/post/2026/10/09/retiring-access-verification-for-tech-provider-apps/)
 - Google: [YouTube API policies](https://developers.google.com/youtube/terms/developer-policies),
   [app verification](https://support.google.com/cloud/answer/13463073)
 - LinkedIn: [Share on LinkedIn](https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin)
 - TikTok: [Content Posting API](https://developers.tiktok.com/doc/content-posting-api-get-started),
   [sharing guidelines](https://developers.tiktok.com/doc/content-sharing-guidelines),
-  [app review](https://developers.tiktok.com/doc/app-review-guidelines)
+  [app review](https://developers.tiktok.com/doc/app-review-guidelines),
+  [sandbox](https://developers.tiktok.com/doc/add-a-sandbox)

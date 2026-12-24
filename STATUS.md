@@ -18,4 +18,4 @@ Social-media scheduling/publishing SaaS (FB/IG/LinkedIn/YouTube/TikTok). Jhome T
 
 **2026-12-19 — Connect your AI.** `GET /connect-ai` plus a sidebar link and a More tile hand the signed-in user to the Gootier MCP; hidden until `GOOTIER_MCP_URL` and `GOOTIER_HANDOFF_KEY` are both set. PR open, not merged.
 
-**2026-12-23 — Social connections, customer-ready.** Spec, plan and submission pack written; nothing built. Finding: Gootier has never published a post, and every account connection has failed at the callback since the 2026-10-11 host change. Progress lowered from 90 to 75 for that reason. Next: the user approves decisions D1 to D8, the owner fixes five settings, then PR 1.
+**2026-12-23 — Social connections, customer-ready.** Spec, plan and submission pack written; nothing built. Finding: Gootier has never published a post, and every account connection has failed at the callback since the 2026-10-11 host change. Progress lowered from 90 to 75 for that reason. Next: the user approves the open decisions, the owner fixes five settings, then PR 1.

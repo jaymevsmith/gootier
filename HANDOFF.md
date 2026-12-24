@@ -1372,7 +1372,7 @@ Branch `claude/tokens-only-billing-4ceba8` (built on `origin/main` `555c094`), P
 **State: documents only, on branch `claude/affectionate-elgamal-0114fe`, not pushed. Waiting for the user's approval.
 No app code, production setting or developer console was changed.**
 
-- Spec: `docs/superpowers/specs/2026-12-23-social-connections-customer-ready-design.md` (decisions D1 to D8)
+- Spec: `docs/superpowers/specs/2026-12-23-social-connections-customer-ready-design.md` (decisions D1 to D9; D8 answered)
 - Plan: `docs/superpowers/plans/2026-12-23-social-connections-customer-ready-plan.md`, with one tests patch and one code patch per
   task in the folder beside it. Cut against `aa7434e`; MCP Server `cc06198`; Gootier MCP `5b73e75`.
 - Submission pack: `docs/oauth-approvals.md`, rewritten. The old one had wrong hosts, wrong LinkedIn rules, and told us to verify
@@ -1406,8 +1406,14 @@ sign-in, it repairs it, as long as it is a 302 and not a cached 301.
 - Meta's "Access Verification" step was retired on 2026-10-09; older guides still list it.
 - The Gootier MCP never shows Gootier's reasons, because they sit under `detail` and it reads the top level. Fixed in the plan, task 13.
 
-**Open:** approval of D1 to D8; Phase 0 settings (owner, no code); Meta Business Verification; console state for all four apps (nobody has
-opened them; the list is in the submission pack). Not tested: any real platform call, S3, or the new pages in a browser.
+**Consoles (read by another session on 2026-12-23, nothing changed).** Meta app `888233130264063` is Unpublished, on Facebook Login for Business,
+with Tech Provider and Business Verification not started, and its portfolio is still "Jhome Automation Consultant LLC". TikTok app
+`7652174604970313744` is an empty draft, and production uses **its** key; the working setup is `Gootier-Sandbox`, under another key.
+The plan tests TikTok on the live site with the sandbox key and swaps back after approval (D9).
+**Company:** the user answered "Biztek.io". The exact legal form is a marked blank in the submission pack.
+
+**Open:** approval of D1 to D7 and D9; the exact legal name; Phase 0 settings (owner, no code); Meta Business Verification; Google and LinkedIn console state, and a few Meta
+and TikTok items (listed in the submission pack). Not tested: any real platform call, S3, or the new pages in a browser.
 
 **Noticed, not part of this:** the Terms still describe subscriptions and credits although Gootier is tokens only. Railway stops
 reading `railway.toml` as config on 2027-01-01.

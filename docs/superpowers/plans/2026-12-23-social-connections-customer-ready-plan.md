@@ -10,7 +10,7 @@
 
 ---
 
-**Status: waiting for the user's approval of [the spec](../specs/2026-12-23-social-connections-customer-ready-design.md) and decisions D1 to D8. Do not start before that.**
+**Status: waiting for the user's approval of [the spec](../specs/2026-12-23-social-connections-customer-ready-design.md) and decisions D1 to D9 (D8 is answered: Biztek.io). Do not start before that.**
 
 ## How this plan carries its code
 
@@ -87,7 +87,8 @@ curl -sI https://gootier.biztek.io/login | grep -i set-cookie
 
 Expected: the cookies say `Secure`.
 
-- [ ] **0.6** Start Meta Business Verification and settle the legal name (D8). See [the submission pack](../../oauth-approvals.md).
+- [ ] **0.6** Meta: fill in Biztek.io's exact legal name, change the business portfolio from "Jhome Automation Consultant LLC", and only
+  then start Business Verification. See [the submission pack](../../oauth-approvals.md).
 
 ---
 
@@ -220,8 +221,9 @@ git apply --index $P/04-public.code.patch && PYTHONPATH=. python3 -m pytest -q t
 
 Expected: `14 passed`.
 
-- [ ] **Step 3: Put the registered legal name (D8) in `_OPERATOR` in `routes/web_routes.py`** and today's date in
-  `_LEGAL_LAST_UPDATED`. If D8 is not settled, stop here and ask.
+- [ ] **Step 3: Set the operator and date.** `_OPERATOR` in `routes/web_routes.py` is already `Biztek.io` (D8). If the owner has given the exact
+  legal name, use that, letter for letter. If not, keep `Biztek.io`, carry on, and list it as open in the PR. Put today's date in
+  `_LEGAL_LAST_UPDATED`.
 - [ ] **Step 4: Commit**
 
 ```bash
@@ -414,6 +416,13 @@ git commit -m "Posts with a result per channel, TikTok approval, and assistant r
   upload that is refused, and each choice on the TikTok page. Check with the keyboard only, too.
 - [ ] **Step 4:** Commit. PR 4, merge on the user's yes.
 
+**Before testing Meta:** the owner creates the Facebook Login for Business configuration (user access token) and sets
+`META_LOGIN_CONFIG_ID`. The Meta app is unpublished, so the test account needs a role on it.
+
+**Before testing TikTok (D9):** production's key belongs to an empty draft and cannot work. The owner puts the **sandbox** key and secret
+in `/admin/env`, adds `https://gootier.biztek.io/oauth/tiktok/callback` to the sandbox, verifies the domain there, and sets
+`TIKTOK_OAUTH_REDIRECT` to the same address. Leave `tiktok` out of `OPEN_PLATFORMS`.
+
 **Live check, one platform at a time, with the owner's accounts.** Tick each only after seeing the post on the platform:
 
 | | Connect | Text | Photo | Video | Scheduled | Refused permission reads well | Disconnect |
@@ -437,14 +446,18 @@ shapes, so the old scheduler would pick them up: **cancel or finish waiting post
 
 ### Task 11: Move each callback to the new address
 
-Do one platform completely before the next. LinkedIn first, then YouTube and Google sign-in, Meta, TikTok.
+Do one platform completely before the next. LinkedIn first, then YouTube and Google sign-in, then Meta.
+TikTok already uses the new address, set before its live check.
 
 - [ ] **Step 1:** The owner adds the new address beside the old one in the console. The list is in the submission pack.
 - [ ] **Step 2:** Set that platform's value in `/admin/env`: `LINKEDIN_OAUTH_REDIRECT`, `YOUTUBE_OAUTH_REDIRECT`, `GOOGLE_AUTH_REDIRECT`,
-  `META_OAUTH_REDIRECT` or `TIKTOK_OAUTH_REDIRECT`.
+  or `META_OAUTH_REDIRECT`.
 - [ ] **Step 3:** Connect a real account. If it fails, put the old value back: it still works through the bridge.
 - [ ] **Step 4:** Record the review videos and submit, following [the submission pack](../../oauth-approvals.md).
-- [ ] **Step 5:** When a platform is approved, add it to `OPEN_PLATFORMS` and connect with an account that has **no role** on the app.
+- [ ] **Step 5: TikTok, once approved.** Disconnect the sandbox connection and cancel its waiting posts. The owner then puts the production key and
+  secret in `/admin/env`. Connect again and post once.
+- [ ] **Step 6: Meta, once approved.** The owner publishes the app.
+- [ ] **Step 7:** When a platform is approved and has passed its step above, add it to `OPEN_PLATFORMS` and connect with an account that has **no role** on the app.
 
 Remove old addresses no sooner than 30 days after the last move. Keep the bridge.
 
