@@ -83,7 +83,7 @@ async def login_submit(
             status_code=403,
         )
 
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, user.session_epoch)
     response = signed_in_redirect(request)
     set_session_cookie(response, token)
     set_flash(response, "success", f"Welcome back, {user.nickname or user.username}!")
@@ -120,7 +120,7 @@ def sso_consume(request: Request, token: str = "", db: Session = Depends(get_db)
     if burned != 1:
         return RedirectResponse(url="/login?error=sso", status_code=303)
 
-    session_token = create_access_token(user.id)
+    session_token = create_access_token(user.id, user.session_epoch)
     response = signed_in_redirect(request)
     response.headers["Cache-Control"] = "no-store"
     set_session_cookie(response, session_token)
@@ -296,7 +296,7 @@ async def verify_email_submit(
     log_action(db, user, "EMAIL_VERIFIED", "User", str(user.id))
 
     # Auto-login after successful verification.
-    access = create_access_token(user.id)
+    access = create_access_token(user.id, user.session_epoch)
     response = templates.TemplateResponse(
         request, "verify_email.html",
         {"error": None, "token": "", "done": True, "email": user.email,

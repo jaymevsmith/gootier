@@ -64,6 +64,8 @@ class User(Base):
     # Jhome Affiliates referral code captured from ?ref= at signup (nullable —
     # most users won't have one). See routes/auth_routes.py signup_submit.
     referral_code = Column(String, nullable=True)
+    # Raised to end every session issued before it (see auth._get_user_from_token).
+    session_epoch = Column(Integer, nullable=False, default=0, server_default="0")
 
     permissions: dict = {}
 
@@ -421,6 +423,7 @@ def _upgrade_users(conn):
     _safe_add_column(conn, "users", "jhome_sub",                 "VARCHAR")
     _safe_add_column(conn, "users", "referral_code",             "VARCHAR")
     _safe_add_column(conn, "users", "jts_wallet_id",             "INTEGER")
+    _safe_add_column(conn, "users", "session_epoch",             "INTEGER NOT NULL DEFAULT 0")
 
 
 def _upgrade_social_connections(conn):

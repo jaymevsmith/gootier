@@ -25,6 +25,7 @@ from auth import SECRET_KEY, get_current_user_optional
 from database import get_db
 from models import User, log_action
 from services import connections, meta_graph
+from services.account_reclaim import reclaim
 from services.env_config import get_env
 from services.flash import set_flash
 from services.friendly_connect import ConnectProblem, describe, friendly, reason_for_error
@@ -398,6 +399,9 @@ GOOGLE_USERINFO  = "https://openidconnect.googleapis.com/v1/userinfo"
 # profile -> read display name (used as nickname)
 GOOGLE_AUTH_SCOPES = "openid email profile"
 
+RECLAIMED = ("This email had never been confirmed, so for your safety we removed the old password, "
+             "disconnected social accounts and cancelled scheduled posts and emails. Connect your accounts again.")
+
 # There is no signed-in user to bind the state to, so it is bound to the browser
 # instead. Without this, someone could send a visitor a callback link that signs
 # them into the sender's account.
@@ -501,16 +505,18 @@ async def google_auth_callback(
     if not email_verified:
         return _google_auth_fail(request, "Google reports this email as unverified.")
 
+    removed = False
     # 1) Match by google_sub first (stable even if the user changes email).
     user = db.query(User).filter(User.google_sub == sub).first()
     is_new = False
     if not user:
         # 2) Fall back to email — links Google to an existing password account.
         user = db.query(User).filter(User.email == email).first()
-        if user:
-            user.google_sub = sub
+        if user and user.is_active:
             if not user.is_verified:
-                user.is_verified = True
+                reclaim(db, user)
+                removed = True
+            user.google_sub = sub
             db.commit()
     if not user:
         # 3) New account — provision with a random unguessable password.
@@ -546,7 +552,7 @@ async def google_auth_callback(
     if not user.is_active:
         return _google_auth_fail(request, "This account is disabled.")
 
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, user.session_epoch)
     response = signed_in_redirect(request)
     set_session_cookie(response, token)
     response.delete_cookie(GOOGLE_STATE_COOKIE, path="/oauth/google")
@@ -554,6 +560,7 @@ async def google_auth_callback(
         response,
         "success",
         f"Welcome to Gootier, {user.nickname or user.username}!" if is_new
+        else RECLAIMED if removed
         else f"Welcome back, {user.nickname or user.username}!",
     )
     return response

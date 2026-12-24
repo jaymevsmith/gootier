@@ -64,9 +64,10 @@ def validate_password(password: str) -> Optional[str]:
     return None
 
 
-def create_access_token(user_id: int) -> str:
+def create_access_token(user_id: int, session_epoch: int = 0) -> str:
+    """Pass the user's session_epoch: a token carrying an older one is refused."""
     expire = datetime.utcnow() + timedelta(minutes=TOKEN_TTL_MINUTES)
-    payload = {"sub": str(user_id), "exp": expire}
+    payload = {"sub": str(user_id), "exp": expire, "ep": session_epoch}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -85,13 +86,18 @@ def set_session_cookie(response: Response, token: str) -> None:
     )
 
 
-def _decode_user_id(token: str) -> Optional[int]:
+def _decode_session(token: str) -> tuple[Optional[int], int]:
+    """(user id, session epoch). Tokens issued before epochs existed count as 0."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         sub = payload.get("sub")
-        return int(sub) if sub is not None else None
-    except (JWTError, ValueError):
-        return None
+        return (int(sub) if sub is not None else None), int(payload.get("ep", 0))
+    except (JWTError, TypeError, ValueError):
+        return None, 0
+
+
+def _decode_user_id(token: str) -> Optional[int]:
+    return _decode_session(token)[0]
 
 
 def _load_permissions(db: Session, user: User) -> None:
@@ -107,10 +113,12 @@ def _load_permissions(db: Session, user: User) -> None:
 
 
 def _get_user_from_token(db: Session, token: str) -> Optional[User]:
-    user_id = _decode_user_id(token)
+    user_id, epoch = _decode_session(token)
     if not user_id:
         return None
     user = db.query(User).filter(User.id == user_id, User.is_active == True).first()
+    if user and (user.session_epoch or 0) != epoch:
+        return None
     if user:
         _load_permissions(db, user)
     return user
