@@ -3,12 +3,12 @@ import secrets
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from auth import (
-    get_current_user, hash_password, require_perm, validate_email,
+    create_access_token, get_current_user, require_perm, set_password, set_session_cookie, validate_email,
     validate_password, verify_password,
 )
 from database import get_db
@@ -182,6 +182,7 @@ async def resend_verification(
 @router.post("/profile/password")
 async def change_password(
     payload: PasswordChange,
+    response: Response,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -193,8 +194,9 @@ async def change_password(
     if payload.current_password == payload.new_password:
         raise HTTPException(status_code=400, detail="New password must differ from the current one.")
 
-    user.hashed_password = hash_password(payload.new_password)
+    epoch = set_password(db, user, payload.new_password)
     db.commit()
+    set_session_cookie(response, create_access_token(user.id, epoch))
     log_action(db, user, "PASSWORD_CHANGE", "User", str(user.id))
     return {"ok": True}
 

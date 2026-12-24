@@ -71,6 +71,21 @@ def create_access_token(user_id: int, session_epoch: int = 0) -> str:
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
+def set_password(db: Session, user: User, plain: str) -> int:
+    """Set a new password and end every session issued before it. Returns the
+    new session number for whoever made the change. The caller commits.
+
+    Counted in the database, not from the loaded row, so simultaneous changes
+    cannot write the same number."""
+    db.query(User).filter(User.id == user.id).update({
+        "hashed_password": hash_password(plain),
+        "session_epoch": User.session_epoch + 1,
+        "reset_token": None, "reset_token_expires_at": None,
+    }, synchronize_session=False)
+    db.refresh(user)
+    return user.session_epoch
+
+
 def set_session_cookie(response: Response, token: str) -> None:
     """Mint the session cookie. Single call site so every login path
     (password, signup, email-verify auto-login, /sso/consume, Google OAuth)

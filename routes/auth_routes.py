@@ -9,8 +9,8 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
 from auth import (
-    COOKIE_NAME, create_access_token, get_current_user_optional, hash_password, set_session_cookie,
-    validate_email, validate_password, validate_username, verify_password,
+    COOKIE_NAME, create_access_token, get_current_user_optional, hash_password, set_password,
+    set_session_cookie, validate_email, validate_password, validate_username, verify_password,
 )
 from database import get_db
 from display import install_filters
@@ -424,6 +424,7 @@ async def reset_password_submit(
     password: str = Form(...),
     db: Session = Depends(get_db),
     _csrf: None = Depends(verify_csrf),
+    viewer: Optional[User] = Depends(get_current_user_optional),
 ):
     user = _validate_reset_token(db, token)
     if not user:
@@ -443,12 +444,14 @@ async def reset_password_submit(
             status_code=400,
         )
 
-    user.hashed_password = hash_password(password)
-    user.reset_token = None
-    user.reset_token_expires_at = None
+    signed_in_here = viewer is not None and viewer.id == user.id
+    epoch = set_password(db, user, password)
     db.commit()
     log_action(db, user, "PASSWORD_RESET", "User", str(user.id))
 
-    return templates.TemplateResponse(request, "reset_password.html",
-                                       {"error": None, "token": "", "done": True,
-                                        "csrf_token": get_or_create_token(request)})
+    response = templates.TemplateResponse(request, "reset_password.html",
+                                          {"error": None, "token": "", "done": True,
+                                           "csrf_token": get_or_create_token(request)})
+    if signed_in_here:
+        set_session_cookie(response, create_access_token(user.id, epoch))
+    return response
