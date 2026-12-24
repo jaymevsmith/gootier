@@ -107,6 +107,13 @@
     <ul>
       <li><strong>Railway</strong> — application hosting and managed Postgres database.</li>
       <li><strong>Stripe</strong> — payment processing.</li>
+      <li><strong>Token balance system</strong> (run by Biztek.io) — keeps your token balance and starts your token
+        purchases.  We send it your Gootier account number, your email address, your Biztek.io customer number if you
+        have linked one, and, for each paid use, which feature it was, how much was used and a short description
+        such as &ldquo;AI video, 8s&rdquo;.  We do not send it your prompts, posts or recipient lists.</li>
+      <li><strong>Affiliate program</strong> (run by Biztek.io) — if you signed up through a referral link, we send
+        your Gootier account number and the referral code when you create your account.  If a payment is refunded,
+        we send that payment&rsquo;s reference number.  We do not send your name or email address to it.</li>
       <li><strong>AI providers</strong> — the briefs / prompts you submit to the AI tools are
         sent to our underlying AI provider for inference.  Output is not retained by the provider
         for model training in the configurations we use.</li>

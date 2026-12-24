@@ -301,3 +301,14 @@ def test_a_video_plan_that_cannot_be_used_is_not_charged(site, db, monkeypatch):
     with pytest.raises(ValueError):
         site.post("/api/media/jobs/compose/ai-plan", json={"source_job_ids": [clip.id], "brief": "a brief"})
     assert charged == []
+
+
+def test_signup_makes_no_speed_promise(site):
+    assert "five minutes" not in site.get("/signup").text
+
+
+def test_privacy_names_affiliate_reporting_and_token_balance(site):
+    page = " ".join(site.get("/privacy").text.split())
+    assert "Token balance system" in page
+    assert "Affiliate program" in page
+    assert "referral code" in page

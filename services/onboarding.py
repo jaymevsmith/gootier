@@ -165,7 +165,7 @@ def send_welcome_email(user: User) -> bool:
         f"Welcome to Gootier, {user.nickname or user.username}.",
         "<p style='color:#4b5168; line-height:1.55;'>Your account is ready, tokens are already in your balance, and everything is open to you. Here's the fastest path to your first published post:</p>"
         "<ol style='color:#4b5168; line-height:1.7;'>"
-        "<li>Connect a social account (one OAuth click — Facebook, Instagram, X, LinkedIn, or TikTok).</li>"
+        "<li>Connect your LinkedIn account. Facebook, Instagram, YouTube and TikTok are coming soon.</li>"
         "<li>Compose a post or let the AI builder draft a full campaign.</li>"
         "<li>Schedule it &mdash; we publish at the moment it's due.</li>"
         "</ol>"
