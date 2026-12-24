@@ -325,3 +325,16 @@ def test_a_new_refresh_token_that_cannot_be_saved_is_logged_without_tokens(db, m
         fresh(db, conn, monkeypatch, lambda q: R(200, json={"access_token": "SECRET-A", "refresh_token": "SECRET-R", "expires_in": 7200}))
     assert f"connection {conn.id}: the new refresh token could not be saved" in caplog.text
     assert "SECRET" not in caplog.text
+
+
+def test_a_connection_that_needs_signing_in_again_says_so(test_engine, db):
+    user = person(db)
+    db.add(SocialConnection(user_id=user.id, platform="linkedin", account_name="Ann", access_token="x",
+                            is_active=True, status="needs_reconnect", status_reason="Sign in to LinkedIn again."))
+    db.add(SocialConnection(user_id=user.id, platform="youtube", account_name="Chan", access_token="x",
+                            is_active=True, status="active"))
+    db.commit()
+    with browser(test_engine, user) as site:
+        page = site.get("/connections").text
+    assert page.count("Reconnect needed") == 1
+    assert "Sign in to LinkedIn again." in page
