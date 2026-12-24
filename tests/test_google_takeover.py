@@ -153,5 +153,5 @@ def test_every_way_of_signing_in_carries_the_new_session_number(site, db):
     site.cookies.clear()
     assert signed_in(site, site.get("/sso/consume?token=h2").cookies[auth.COOKIE_NAME])
     token = csrf()
-    r = site.post("/verify-email", data={"token": "v2", "csrf_token": token})
+    r = site.post("/verify-email", data={"token": "v2", "csrf_token": token, "password": "Owner-pass-1"})
     assert signed_in(site, r.cookies[auth.COOKIE_NAME])

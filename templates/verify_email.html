@@ -12,21 +12,39 @@
   {% elif not token %}
     <h3>Link no longer valid</h3>
     <p class="sub">{{ error or 'This verification link is invalid or has expired.' }}</p>
-    <p class="text-center small text-muted mt-3">
+    <p class="text-center text-muted mt-3">
       Sign in and head to your profile page to request a fresh link.
     </p>
     <a href="/login" class="btn tj-grad-btn w-100 mt-2">Sign in</a>
   {% else %}
     <h3>Confirm your email</h3>
-    <p class="sub">Click the button below to confirm <strong>{{ email }}</strong>.</p>
+    <p class="sub">{% if ask_password %}Enter your password{% else %}Click the button below{% endif %} to confirm <strong>{{ email }}</strong>.</p>
+
+    {% if error %}<div class="alert alert-danger py-2">{{ error }}</div>{% endif %}
 
     <form method="post" action="/verify-email">
       <input type="hidden" name="token" value="{{ token }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if ask_password %}
+      <div class="mb-4">
+        <label class="form-label" for="password">Password</label>
+        <input type="password" class="form-control" id="password" name="password" required autocomplete="current-password">
+        <p class="text-muted mt-2 mb-0">Forgot it? <a href="/forgot-password">Set a new one</a>. If you sign in with Google, <a href="/login">sign in</a> and then open this link again.</p>
+      </div>
+      {% endif %}
       <button type="submit" class="btn tj-grad-btn w-100">Confirm email</button>
     </form>
 
-    <p class="text-center mt-4 mb-0 small text-muted">
+    {% if can_take_over %}
+    <form method="post" action="/verify-email/not-me" class="mt-4 text-center">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <p class="text-muted mb-2">Did not create this account? Take it over: its password and connected channels are removed, and waiting posts are cancelled.</p>
+      <button type="submit" class="btn btn-outline-secondary w-100">I did not create this account</button>
+    </form>
+    {% endif %}
+
+    <p class="text-center mt-4 mb-0 text-muted">
       Wrong account? <a href="/login">Sign in to another</a>
     </p>
   {% endif %}
