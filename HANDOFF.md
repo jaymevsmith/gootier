@@ -1472,3 +1472,18 @@ not stop it); the other Phase 0 settings; the exact legal company name.
 
 **Trap:** any push to `main` deploys production, documents included. This entry travels on `docs/social-connect-repair-live` and
 is meant to land with PR 25.
+
+## Live settings corrected: App URL and YouTube return address (2026-12-24)
+
+Two rows in the production `env_configs` table (what `/admin/env` edits) were changed, each approved by the owner. No deploy; `get_env` reads them on demand. Both are in `action_logs` as `ENV_UPDATE` with "by AI assistant, owner approved".
+
+- `APP_URL`: saved value cleared (was `https://gootier.jhomeautomation.com`). The Railway value `https://gootier.biztek.io` now applies. Needed before PR 26: media links are built from it, the old host redirects, and TikTok refuses redirected media links.
+- `YOUTUBE_OAUTH_REDIRECT`: was the Google sign-in callback, now `https://gootier.jhomeautomation.com/oauth/youtube/callback`. Google's authorize page accepts it for our client (a made-up address gets `redirect_uri_mismatch`). `GOOGLE_AUTH_REDIRECT` is separate and unchanged.
+- Undo: put the old value back in `/admin/env`.
+
+**Still open**
+- No real YouTube connection has been made yet.
+- `https://gootier.biztek.io/oauth/youtube/callback` is NOT registered with Google yet (`redirect_uri_mismatch`). Register it before moving the callbacks to the new host.
+- Storage for PR 26 will be in the Biztek.io AWS account (022392387385), not 442847318070. Planned bucket: `gootier-media-022392387385-us-east-1-an`, versioning off, unfinished multipart uploads cleared after 1 day. Not approved or created yet.
+
+**Trap:** clear a saved setting by emptying its value, never by deleting the row: startup re-seeds a missing row from the environment.
