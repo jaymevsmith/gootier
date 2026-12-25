@@ -8,7 +8,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -22,7 +22,7 @@ from models import MediaFile, SocialPost, User
 from services.media_library import (
     MAX_VIDEO_BYTES, MediaProblem, delete_file, open_upload_link, public_url, store_file, take_upload_link,
 )
-from services.storage import get_storage
+from services.storage import MissingFile, error_code, get_storage
 
 router = APIRouter()
 logger = logging.getLogger("gootier.media")
@@ -126,6 +126,23 @@ def remove_media(media_id: int, request: Request, user: User = Depends(get_curre
     return {"ok": True}
 
 
+class _FileResponse(StreamingResponse):
+    """Closes the open file however the response ends, even if it never started."""
+    def __init__(self, stored, **kw):
+        super().__init__(stored, **kw)
+        self.stored = stored
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.stored.close()
+
+
+def _no_file(status: int, detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail}, status_code=status, headers={"Cache-Control": "no-store"})
+
+
 _NAME = re.compile(r"([A-Za-z0-9_-]{20,64})\.(jpg|mp4)")
 
 
@@ -151,9 +168,17 @@ def serve_media(name: str, request: Request, db: Session = Depends(get_db)):
     headers["Content-Length"] = str(end - start + 1)
     if request.method == "HEAD":
         return Response(status_code=status, headers=headers, media_type=media.mime_type)
-    body, mime = get_storage(db).read(media.storage_key, start, end), media.mime_type
-    db.close()                              # a slow download must not hold a database connection
-    return StreamingResponse(body, status_code=status, headers=headers, media_type=mime)
+    key, mime = media.storage_key, media.mime_type
+    try:
+        storage = get_storage(db)
+        db.close()                          # storage can be slow: hold no database connection
+        stored = storage.read(key, start, end)      # before any status goes out
+    except MissingFile:
+        return _no_file(404, "Not found")
+    except Exception as exc:                # type and code only: the text can carry the key
+        logger.error("media read failed: %s", f"{type(exc).__name__} {error_code(exc)}".rstrip())
+        return _no_file(503, "That file is not available just now.")
+    return _FileResponse(stored, status_code=status, headers=headers, media_type=mime)
 
 
 # ---- the one-file link an AI assistant hands to its customer
