@@ -6,6 +6,7 @@ app does not have, so it is not used.
 https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/share-on-linkedin
 """
 import asyncio
+import re
 from urllib.parse import quote
 
 import httpx
@@ -38,6 +39,10 @@ def refusal(resp: httpx.Response) -> Result:
     if resp.status_code >= 500:
         return Result("retry", code="busy", message="LinkedIn is not answering. Gootier will try again shortly.")
     return Result("failed", code="refused", message="LinkedIn did not accept this post. Check the text and media, then try again.")
+
+
+def _link(urn):
+    return f"https://www.linkedin.com/feed/update/{urn}" if urn else None
 
 
 async def _stream(media):
@@ -124,7 +129,12 @@ class LinkedIn:
                 "specificContent": {"com.linkedin.ugc.ShareContent": share},
                 "visibility": {"com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"}}
         resp = await final_call(client.post(f"{API}/ugcPosts", headers=_headers(job.token), json=body))
+        if resp.status_code == 422 and "DUPLICATE_POST" in resp.text.upper():
+            found = re.search(r"urn:li:(?:share|ugcPost):\d+", resp.text)     # the post it duplicates
+            urn = found.group(0) if found else None
+            return Result("published", external_id=urn, url=_link(urn), code="already_there",
+                          message="LinkedIn already has this exact post, so it was not posted a second time.")
         if resp.status_code >= 400:
             return refusal(resp)
         urn = resp.headers.get("x-restli-id")
-        return Result("published", external_id=urn, url=f"https://www.linkedin.com/feed/update/{urn}" if urn else None)
+        return Result("published", external_id=urn, url=_link(urn))

@@ -3,7 +3,7 @@ import secrets
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -13,15 +13,15 @@ from auth import (
 )
 from database import get_db
 from models import (
-    EmailBlast, SocialConnection, SocialPost, User, log_action,
+    EmailBlast, PostTarget, SocialConnection, SocialPost, User, log_action,
 )
-from services import connections
+from services import connections, posts
 from services.ai_generator import generate_campaign
 from services.media import (
     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
     resolve_model, submit_job,
 )
-from services.social_publish import publish_to_connections
+from services.publishing import engine
 from services.times import to_utc_naive
 
 logger = logging.getLogger("gootier.api")
@@ -43,6 +43,7 @@ class SocialPostCreate(BaseModel):
     video_url: Optional[str] = None
     link_url: Optional[str] = None
     scheduled_at: Optional[datetime] = None
+    options: dict[str, dict] = Field(default_factory=dict)     # per platform, e.g. {"youtube": {"title": ...}}
 
 
 class EmailBlastCreate(BaseModel):
@@ -234,54 +235,49 @@ async def disconnect(
     return {"ok": True}
 
 
+def _my_post(db: Session, user: User, post_id: int) -> SocialPost:
+    post = db.query(SocialPost).filter(SocialPost.id == post_id, SocialPost.user_id == user.id).first()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return post
+
+
 @router.post("/social/posts")
 async def create_post(
     payload: SocialPostCreate,
+    background: BackgroundTasks,
     user: User = Depends(require_perm("marketing.social_post")),
     db: Session = Depends(get_db),
 ):
-    if not payload.connection_ids:
-        # Zero channels would pass the check below (0 == 0) and count as published.
-        raise HTTPException(status_code=400, detail="Choose at least one channel.")
-    owned = db.query(SocialConnection).filter(
-        SocialConnection.id.in_(payload.connection_ids),
-        SocialConnection.user_id == user.id,
-        SocialConnection.is_active == True,  # noqa: E712
-    ).all()
-    if len(owned) != len(payload.connection_ids):
-        raise HTTPException(status_code=400, detail="One or more connections invalid")
-
-    post = SocialPost(
-        user_id=user.id,
-        content=payload.content,
-        image_url=payload.image_url,
-        video_url=payload.video_url,
-        link_url=payload.link_url,
-        connection_ids=",".join(str(c.id) for c in owned),
-        scheduled_at=to_utc_naive(payload.scheduled_at),
-        status="pending",
-    )
-    db.add(post)
-    db.commit()
-    db.refresh(post)
-
-    if not payload.scheduled_at:
-        results = await publish_to_connections(
-            owned, post.content,
-            link_url=post.link_url,
-            image_url=post.image_url,
-            video_url=post.video_url,
-        )
-        successes = sum(1 for r in results.values() if r.get("success"))
-        post.status = ("published" if successes == len(owned)
-                       else "partial" if successes else "failed")
-        post.published_at = datetime.utcnow()
-        import json as _json
-        post.publish_results = _json.dumps({str(k): v for k, v in results.items()})
-        db.commit()
-
+    try:
+        post = await posts.create_post(
+            db, user, text=payload.content, connection_ids=payload.connection_ids, image_url=payload.image_url,
+            video_url=payload.video_url, link_url=payload.link_url, scheduled_at=to_utc_naive(payload.scheduled_at),
+            options=payload.options)
+    except posts.PostProblem as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     log_action(db, user, "CREATE", "SocialPost", str(post.id))
-    return {"id": post.id, "status": post.status}
+    if post.scheduled_at is None:
+        background.add_task(posts.send_now, post.id)
+    return {**posts.describe(db, post), "status": post.status if post.scheduled_at else "publishing"}
+
+
+@router.get("/social/posts/{post_id}")
+def read_post(post_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return posts.describe(db, _my_post(db, user, post_id))
+
+
+@router.post("/social/posts/{post_id}/targets/{target_id}/retry")
+def retry_target(post_id: int, target_id: int, background: BackgroundTasks,
+                 user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    post = _my_post(db, user, post_id)
+    target = db.query(PostTarget).filter(PostTarget.id == target_id, PostTarget.post_id == post.id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="Post not found")
+    if not posts.retry(db, post, target):
+        raise HTTPException(status_code=409, detail="This one may already be live, so it cannot be sent again from here. Check the account first.")
+    background.add_task(posts.send_now, post.id)
+    return posts.describe(db, post)
 
 
 @router.patch("/social/posts/{post_id}/reschedule")
@@ -301,11 +297,19 @@ async def reschedule_post(
     when = to_utc_naive(payload.scheduled_at)
     if when < datetime.utcnow():
         raise HTTPException(status_code=400, detail="Cannot reschedule into the past")
-    post.scheduled_at = when
-    db.commit()
+    posts.reschedule(db, post, when)
     log_action(db, user, "UPDATE", "SocialPost", str(post.id),
                detail=f"Rescheduled to {when.isoformat()}Z")
     return {"ok": True, "scheduled_at": post.scheduled_at}
+
+
+def _while_pending(db: Session, blast: EmailBlast, changes: dict, refusal: str) -> None:
+    """One UPDATE with the condition in it: the scheduler may have just started sending."""
+    changed = db.query(EmailBlast).filter(EmailBlast.id == blast.id, EmailBlast.status == "pending").update(
+        changes, synchronize_session=False)
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=400, detail=refusal)
 
 
 @router.patch("/email-blasts/{blast_id}/reschedule")
@@ -325,8 +329,7 @@ async def reschedule_blast(
     when = to_utc_naive(payload.scheduled_at)
     if when < datetime.utcnow():
         raise HTTPException(status_code=400, detail="Cannot reschedule into the past")
-    blast.scheduled_at = when
-    db.commit()
+    _while_pending(db, blast, {"scheduled_at": when}, "Only pending blasts can be rescheduled")
     log_action(db, user, "UPDATE", "EmailBlast", str(blast.id),
                detail=f"Rescheduled to {when.isoformat()}Z")
     return {"ok": True, "scheduled_at": blast.scheduled_at}
@@ -343,10 +346,8 @@ async def cancel_post(
     ).first()
     if not post:
         raise HTTPException(status_code=404, detail="Post not found")
-    if post.status != "pending":
-        raise HTTPException(status_code=400, detail="Only pending posts can be cancelled")
-    post.status = "cancelled"
-    db.commit()
+    if not posts.cancel(db, post):
+        raise HTTPException(status_code=400, detail="This post has already been sent.")
     return {"ok": True}
 
 
@@ -404,8 +405,7 @@ async def cancel_blast(
         raise HTTPException(status_code=404, detail="Blast not found")
     if blast.status != "pending":
         raise HTTPException(status_code=400, detail="Only pending blasts can be cancelled")
-    blast.status = "cancelled"
-    db.commit()
+    _while_pending(db, blast, {"status": "cancelled"}, "Only pending blasts can be cancelled")
     log_action(db, user, "DELETE", "EmailBlast", str(blast.id), detail="Cancelled by user")
     return {"ok": True}
 
@@ -521,6 +521,14 @@ async def ai_schedule(
         ).all()
         if len(owned) != len(payload.connection_ids):
             raise HTTPException(status_code=400, detail="One or more connections invalid")
+        platforms = {c.platform for c in owned}
+        if "youtube" in platforms:
+            raise HTTPException(status_code=400, detail="Post to YouTube from Compose, where you can set the title and audience.")
+        makes = payload.media or MediaScheduleSettings()
+        for i in payload.items:
+            has_media = i.image_url or (makes.generate_images and i.image_prompt) or (makes.generate_videos and i.video_prompt)
+            if i.kind == "social_post" and not has_media and platforms & {"instagram", "tiktok"}:
+                raise HTTPException(status_code=400, detail="Instagram and TikTok need a picture or video on every post. Turn on AI images, or untick those channels.")
 
     if needs_email:
         if not payload.recipients:
@@ -629,6 +637,7 @@ async def ai_schedule(
                 else:
                     post.video_job_id = job.id
                     enqueued_video_jobs += 1
+            engine.create_targets(db, post, owned, {})
 
         elif item.kind == "email_blast":
             db.add(EmailBlast(

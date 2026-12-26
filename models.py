@@ -160,7 +160,8 @@ class EmailBlast(Base):
     sent_count = Column(Integer, default=0)
     failed_count = Column(Integer, default=0)
     scheduled_at = Column(DateTime, nullable=True)
-    status = Column(String, default="pending", nullable=False)
+    status = Column(String, default="pending", nullable=False)  # ... | sending | interrupted
+    claimed_at = Column(DateTime, nullable=True)  # when a worker started sending
     ai_generated = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
@@ -478,6 +479,7 @@ def _upgrade_media(conn):
     _safe_add_column(conn, "media_jobs",   "compose_meta_json",    "TEXT")
     _safe_add_column(conn, "social_posts", "analytics_json",       "TEXT")
     _safe_add_column(conn, "social_posts", "analytics_fetched_at", "TIMESTAMP")
+    _safe_add_column(conn, "email_blasts", "claimed_at",           "TIMESTAMP")
 
 
 def _seed_env_configs(db) -> None:

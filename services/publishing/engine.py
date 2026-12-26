@@ -29,6 +29,16 @@ APPROVAL_LIMIT = timedelta(days=7)
 DONE_OK = {"published", "delivered"}
 OPEN = {"queued", "publishing", "processing", "needs_approval"}
 UNKNOWN = "This may have gone out. Check the account before posting again."
+FINISHED = ("published", "partial", "failed", "cancelled")
+
+# Set by the scheduler as it starts. Until then nothing with a set time is sent: during a
+# deploy the previous process may still be running, and if it is the old kind, which
+# claims nothing, it is sending those itself.
+hold_until: Optional[datetime] = None
+
+
+def holding(now: datetime) -> bool:
+    return hold_until is not None and now < hold_until
 
 
 def validate(connections: Iterable[SocialConnection], *, text: str, link_url: Optional[str], image, video,
@@ -53,12 +63,76 @@ def create_targets(db: Session, post: SocialPost, connections: Iterable[SocialCo
 
 
 def claim(db: Session, target_id: int, from_status: str, now: datetime) -> bool:
-    """True for exactly one caller, however many workers ask."""
-    changed = db.query(PostTarget).filter(
+    """True for exactly one caller, however many workers ask.
+
+    The post leaves "pending" in the same transaction, which is the only state the
+    previous version of the app sends from, so a rollback cannot send it again.
+    """
+    post_id = db.query(PostTarget.post_id).filter(PostTarget.id == target_id).scalar_subquery()
+    open_post = db.query(SocialPost).filter(
+        SocialPost.id == post_id, SocialPost.status.in_(("pending", "publishing")),
+    ).update({"status": "publishing"}, synchronize_session=False)
+    changed = open_post and db.query(PostTarget).filter(
         PostTarget.id == target_id, PostTarget.status == from_status, PostTarget.next_attempt_at <= now,
     ).update({"status": "publishing", "claimed_at": now}, synchronize_session=False)
+    if changed != 1:
+        db.rollback()
+        return False
     db.commit()
-    return changed == 1
+    return True
+
+
+def old_outcome(entry: dict, platform: str) -> dict:
+    """What a result saved by the previous version of the app means. Its errors are the
+    platform's own text, which is never shown."""
+    label = PLATFORMS[platform].label if platform in PLATFORMS else "The platform"
+    error = str(entry.get("error") or "")
+    if entry.get("success"):
+        external = entry.get("post_id")
+        url = entry.get("url")
+        if not url and str(external).startswith("urn:li:"):
+            url = f"https://www.linkedin.com/feed/update/{external}"
+        return {"status": "published", "error_code": None, "message": None, "external_id": external, "url": url}
+    if "DUPLICATE_POST" in error:
+        return {"status": "published", "error_code": "already_there", "external_id": None, "url": None,
+                "message": f"This is already on {label}. A second copy was refused."}
+    code, message = "outcome_unknown", f"{label} did not take this, or did not answer. Check the account before posting again."
+    if entry.get("plain"):
+        code, message = "refused", str(entry["plain"])
+    elif "requires an image or video" in error:
+        code, message = "refused", "It needs a picture or a video."
+    elif "requires a video" in error:
+        code, message = "refused", "It needs a video."
+    elif error.startswith("Reconnect"):
+        code, message = "reconnect", f"{label} needs to be connected again."
+    elif "no longer connected" in error:
+        code, message = "reconnect", "This channel was disconnected before the post was due."
+    return {"status": "failed", "error_code": code, "message": message, "external_id": None, "url": None}
+
+
+def old_results(post: SocialPost) -> dict:
+    try:
+        results = json.loads(post.publish_results or "{}")
+    except ValueError:
+        return {}
+    return results if isinstance(results, dict) else {}
+
+
+def reconcile(db: Session) -> None:
+    """A finished post with a channel still waiting was finished by the previous version
+    of the app (during a deploy, or after a rollback). Record that; never send it again."""
+    rows = db.query(PostTarget, SocialPost).join(SocialPost, SocialPost.id == PostTarget.post_id).filter(
+        PostTarget.status.in_(("queued", "needs_approval")), SocialPost.status.in_(FINISHED)).all()
+    for target, post in rows:
+        if post.status == "cancelled":
+            changes = {"status": "cancelled"}
+        else:
+            changes = old_outcome(old_results(post).get(str(target.connection_id)) or {}, target.platform)
+            if changes["status"] == "published":
+                changes["published_at"] = post.published_at
+        db.query(PostTarget).filter(PostTarget.id == target.id, PostTarget.status == target.status).update(
+            changes, synchronize_session=False)
+    db.commit()
 
 
 def rollup(db: Session, post: SocialPost) -> None:
@@ -142,6 +216,13 @@ async def run_target(db: Session, target_id: int, from_status: str, now: Optiona
     now = now or datetime.utcnow()
     target = db.get(PostTarget, target_id)
     post = db.get(SocialPost, target.post_id)
+    if from_status == "queued" and post.scheduled_at is not None:
+        if holding(now):
+            return
+        if post.scheduled_at > now:             # moved by a process that does not know about targets
+            target.next_attempt_at = post.scheduled_at
+            db.commit()
+            return
     media, problem = (None, None), ""
     if from_status != "processing":     # the platform has the file by then; it may be gone here
         try:
@@ -178,6 +259,9 @@ async def _attempt(db, target, post, media, from_status) -> Result:
     watching = from_status == "processing"    # the platform has the content: never say it was not sent
     if watching:                              # keep watching; never start a second upload
         busy = Result("processing", ref=target.provider_ref)
+    if not conn.is_active and not watching:
+        return Result("failed", code="reconnect", message="This channel was disconnected before the post was due, "
+                                                          "so it did not get the post. Connect it again, then retry.")
     try:
         token = await fresh_token(db, conn.id)
         job = Job(connection=conn, token=token, text=post.content, link_url=post.link_url, image=media[0],
@@ -231,6 +315,7 @@ def sweep(db: Session, now: Optional[datetime] = None) -> None:
 
 async def process_due(db: Session, limit: int = 20) -> None:
     now = datetime.utcnow()
+    reconcile(db)
     sweep(db, now)
     due = db.query(PostTarget.id, PostTarget.status).filter(
         PostTarget.status.in_(("queued", "processing")), PostTarget.next_attempt_at <= now,

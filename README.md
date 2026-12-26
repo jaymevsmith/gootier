@@ -81,7 +81,8 @@ Locked keys (`SECRET_KEY`, `DATABASE_URL`) can only change via deploy — rotati
 │   └── admin_routes.py         # /admin/users, /admin/env, /admin/logs
 ├── services/
 │   ├── scheduler.py            # 60s asyncio loop publishing due posts + blasts
-│   ├── social_publish.py       # Facebook Pages publish via Graph API
+│   ├── posts.py                # One way to make a post: page, campaign builder, assistants
+│   ├── publishing/             # Claims and sends each channel; one module per platform
 │   ├── email_utils.py          # SMTP send for verification, reset, blasts
 │   ├── ai_generator.py         # Anthropic campaign generator with prompt caching
 │   ├── env_config.py           # Runtime env overrides (DB > os.environ > default)
@@ -116,7 +117,7 @@ Never use `alert()`, `confirm()`, or inline toast HTML. Validation uses `warning
 `/oauth/facebook/start` HMAC-signs the state value as `<user_id>:<nonce>:<sig>` using `SECRET_KEY`. `/oauth/facebook/callback` requires the authenticated cookie session to match the state's `user_id`, blocking forged callbacks that would attach a Facebook Page to someone else's account.
 
 ### Background scheduler
-`services/scheduler.py` runs as an `asyncio.create_task` in the FastAPI lifespan. Every 60 seconds it queries due `SocialPost` and `EmailBlast` rows, publishes them via `social_publish` / `email_utils`, stores per-platform JSON results, and updates each row's `status` to `published`, `partial`, `failed`, or `sent`.
+`services/scheduler.py` runs as an `asyncio.create_task` in the FastAPI lifespan. Every 60 seconds it queries due `SocialPost` and `EmailBlast` rows, claims each channel or blast before sending it via `services/publishing` / `email_utils`, and records the result (`published`, `partial`, `failed`, `sent`).
 
 ## Admin panel
 

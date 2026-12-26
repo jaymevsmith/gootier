@@ -19,13 +19,14 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from auth import SECRET_KEY, get_current_user_optional
 from database import get_db
 from models import User, log_action
 from services import connections, meta_graph
 from services.account_reclaim import reclaim
+from services.platform_cards import may_connect
 from services.env_config import get_env
 from services.flash import set_flash
 from services.friendly_connect import (
@@ -77,9 +78,11 @@ def _connected(db: Session, user: User, platform: str, names: list[str]) -> Redi
     return response
 
 
-def _connect_user(user: Optional[User]) -> User:
+def _connect_user(user: Optional[User], platform: str = "") -> User:
     if user is None:
         raise ConnectProblem("signed_out")
+    if platform and not may_connect(object_session(user), user, platform):
+        raise ConnectProblem("not_configured")
     return user
 
 
@@ -104,7 +107,7 @@ def _meta_redirect() -> str:
 @router.get("/facebook/start")
 @friendly("facebook")
 async def facebook_start(user: User = Depends(get_current_user_optional), db: Session = Depends(get_db)):
-    user = _connect_user(user)
+    user = _connect_user(user, "facebook")
     if not _meta_app_id():
         raise ConnectProblem("not_configured")
     params = {"client_id": _meta_app_id(), "redirect_uri": _meta_redirect(), "response_type": "code",
@@ -173,7 +176,7 @@ LI_SCOPES    = "openid profile email w_member_social"
 @router.get("/linkedin/start")
 @friendly("linkedin")
 async def linkedin_start(user: User = Depends(get_current_user_optional)):
-    user = _connect_user(user)
+    user = _connect_user(user, "linkedin")
     if not _li_client_id():
         raise ConnectProblem("not_configured")
     params = {
@@ -234,7 +237,7 @@ YT_SCOPES    = "https://www.googleapis.com/auth/youtube.upload https://www.googl
 @router.get("/youtube/start")
 @friendly("youtube")
 async def youtube_start(user: User = Depends(get_current_user_optional)):
-    user = _connect_user(user)
+    user = _connect_user(user, "youtube")
     if not _yt_client_id():
         raise ConnectProblem("not_configured")
     params = {
@@ -290,25 +293,6 @@ async def youtube_callback(
     return _connected(db, user, "youtube", names)
 
 
-# Needed by services/social_publish.py for the refresh-token dance
-def refresh_youtube_access_token(refresh_token: str) -> dict:
-    """Synchronous helper — used by the scheduler's publish path. Returns the
-    full token-endpoint response (caller persists the new access_token +
-    expires_at)."""
-    import httpx as _httpx
-    resp = _httpx.post(
-        YT_TOKEN, timeout=20.0,
-        data={
-            "refresh_token": refresh_token,
-            "client_id": _yt_client_id(),
-            "client_secret": _yt_client_secret(),
-            "grant_type": "refresh_token",
-        },
-    )
-    resp.raise_for_status()
-    return resp.json()
-
-
 # --------------------------------------------------------------------------- #
 # TikTok — OAuth 2.0
 # --------------------------------------------------------------------------- #
@@ -326,7 +310,7 @@ TT_USERINFO  = "https://open.tiktokapis.com/v2/user/info/"
 @router.get("/tiktok/start")
 @friendly("tiktok")
 async def tiktok_start(user: User = Depends(get_current_user_optional)):
-    user = _connect_user(user)
+    user = _connect_user(user, "tiktok")
     if not _tt_client_key():
         raise ConnectProblem("not_configured")
     params = {

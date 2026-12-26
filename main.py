@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 load_dotenv()
 
 from models import init_db  # noqa: E402  (load env first)
-from routes import admin_routes, auth_routes, internal_routes, media_file_routes, media_routes, meta_callback_routes, oauth_routes, stripe_routes, web_routes
+from routes import admin_routes, auth_routes, internal_routes, media_file_routes, media_routes, meta_callback_routes, oauth_routes, post_routes, stripe_routes, web_routes
 from routes.api_routes import router as api_router
 from services.csrf import CSRFCookieMiddleware
 from services.scheduler import scheduler_loop
@@ -83,6 +83,7 @@ app.include_router(admin_routes.router)
 app.include_router(media_routes.router)
 app.include_router(media_file_routes.router)
 app.include_router(meta_callback_routes.router)
+app.include_router(post_routes.router)
 app.include_router(internal_routes.router)
 app.add_exception_handler(internal_routes.MissingZoneRefusal, internal_routes.missing_zone_response)
 app.include_router(api_router)

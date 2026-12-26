@@ -52,7 +52,7 @@
 
       <div class="nav-section-label">Schedule</div>
       <a href="/calendar"    class="{% if request.url.path == '/calendar' %}active{% endif %}"><i class="fas fa-calendar-days"></i> Calendar</a>
-      <a href="/scheduled"   class="{% if request.url.path == '/scheduled' %}active{% endif %}"><i class="fas fa-clock"></i> Queue</a>
+      <a href="/scheduled"   class="{% if request.url.path == '/scheduled' %}active{% endif %}"><i class="fas fa-clock"></i> Posts</a>
 
       <div class="nav-section-label">Account</div>
       <a href="/profile"     class="{% if request.url.path == '/profile' %}active{% endif %}"><i class="fas fa-user"></i> Profile</a>
@@ -154,7 +154,7 @@
   <div class="g-more-group-label">Schedule</div>
   <div class="g-more-grid">
     <a href="/scheduled" class="g-more-tile {{ 'active' if p == '/scheduled' }}">
-      <i class="fas fa-clock" aria-hidden="true"></i><span>Queue</span>
+      <i class="fas fa-clock" aria-hidden="true"></i><span>Posts</span>
     </a>
   </div>
 

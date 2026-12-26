@@ -106,6 +106,8 @@
             {% if b.status == 'sent' %}<span class="hl hl-success">{{ b.status }}</span>
             {% elif b.status == 'pending' %}<span class="hl hl-warning">{{ b.status }}</span>
             {% elif b.status == 'partial' %}<span class="hl hl-warning">{{ b.status }} ({{ b.sent_count }}/{{ b.recipient_count }})</span>
+            {% elif b.status == 'sending' %}<span class="hl hl-warning">{{ b.status }}</span>
+            {% elif b.status == 'interrupted' %}<span class="hl hl-danger">May be partly sent. Check before sending again.</span>
             {% elif b.status == 'cancelled' %}<span class="hl hl-muted">{{ b.status }}</span>
             {% else %}<span class="hl hl-danger">{{ b.status }}</span>{% endif %}
           </td>

@@ -1,116 +1,85 @@
 {% extends "base.html" %}
-{% block title %}Scheduled &middot; Gootier{% endblock %}
+{% block title %}Posts &middot; Gootier{% endblock %}
+{% set icons = {"facebook": "fab fa-facebook", "instagram": "fab fa-instagram", "linkedin": "fab fa-linkedin", "youtube": "fab fa-youtube", "tiktok": "fab fa-tiktok"} %}
+{% set empty = {
+  "upcoming": ("Nothing is scheduled", "Write a post and pick a time, or let the campaign builder draft a few."),
+  "needs-you": ("Nothing needs you", "TikTok approvals and accounts to reconnect show up here."),
+  "published": ("Nothing published yet", "Once a post goes out, its link appears here."),
+  "failed": ("Nothing has failed", "If a post does not go out, the reason appears here."),
+} %}
 
 {% block page_header %}
 <div class="page-header-row">
-  <div>
-    <div class="eyebrow">Schedule</div>
-    <h1>Queue</h1>
-    <p class="lede">Posts and email blasts waiting to fire. Cancel anything before its time comes.</p>
-  </div>
-  <div class="actions">
-    <a href="/compose" class="btn btn-soft"><i class="fas fa-pen me-2"></i>New post</a>
-    <a href="/ai-builder" class="btn tj-grad-btn"><i class="fas fa-wand-magic-sparkles me-2"></i>AI campaign</a>
-  </div>
+  <div><h1>Posts</h1><p class="lede">What is going out, what went out, and what needs you.</p></div>
+  <div class="actions"><a href="/compose" class="btn tj-grad-btn">New post</a></div>
 </div>
 {% endblock %}
 
 {% block content %}
-<div class="row g-4">
-  <div class="col-lg-7">
-    <div class="card-x">
-      <div class="card-x-header">
-        <h6><i class="fas fa-share-nodes me-2 text-muted"></i>Social posts <span class="hl hl-muted ms-2">{{ posts|length }}</span></h6>
-      </div>
-      <div class="card-x-body p-0">
-        {% if posts %}
-          {% for p in posts %}
-          <div class="d-flex align-items-start gap-3 px-4 py-3" style="border-bottom:1px solid var(--g-border-soft);">
-            <div class="stat-icon stat-icon-purple" style="width:36px;height:36px;font-size:.85rem;flex-shrink:0;">
-              <i class="fas fa-share-nodes"></i>
-            </div>
-            <div class="flex-grow-1 min-width-0">
-              <div class="d-flex align-items-center">
-                <span class="small-meta font-monospace">{{ p.scheduled_at.strftime('%a %b %d &middot; %H:%M UTC') if p.scheduled_at else 'immediate' }}</span>
-                {% if p.ai_generated %}<span class="hl hl-purple ms-2"><i class="fas fa-wand-magic-sparkles me-1"></i>AI</span>{% endif %}
-              </div>
-              <div class="mt-1" style="white-space:pre-wrap;">{{ p.content[:200] }}{% if p.content|length > 200 %}…{% endif %}</div>
-            </div>
-            <button class="btn btn-soft btn-sm" data-cancel-post="{{ p.id }}">
-              <i class="fas fa-xmark me-1"></i> Cancel
-            </button>
-          </div>
-          {% endfor %}
-        {% else %}
-        <div class="empty-state" style="border:none; padding:2rem 1rem;">
-          <div class="empty-icon"><i class="fas fa-share-nodes"></i></div>
-          <h5>No scheduled posts</h5>
-          <p>Compose or generate something to fill your queue.</p>
-        </div>
-        {% endif %}
-      </div>
-    </div>
-  </div>
+<nav class="post-tabs" aria-label="Posts by state">
+  {% for t in tabs %}<a href="/scheduled?tab={{ t.key }}" {% if t.key == tab %}aria-current="page"{% endif %}>{{ t.label }} <span>{{ t.count }}</span></a>{% endfor %}
+</nav>
 
-  <div class="col-lg-5">
-    <div class="card-x">
-      <div class="card-x-header">
-        <h6><i class="fas fa-envelope me-2 text-muted"></i>Email blasts <span class="hl hl-muted ms-2">{{ blasts|length }}</span></h6>
-      </div>
-      <div class="card-x-body p-0">
-        {% if blasts %}
-          {% for b in blasts %}
-          <div class="d-flex align-items-start gap-3 px-4 py-3" style="border-bottom:1px solid var(--g-border-soft);">
-            <div class="stat-icon stat-icon-warning" style="width:36px;height:36px;font-size:.85rem;flex-shrink:0;">
-              <i class="fas fa-envelope"></i>
-            </div>
-            <div class="flex-grow-1 min-width-0">
-              <div class="small-meta font-monospace">{{ b.scheduled_at.strftime('%a %b %d &middot; %H:%M UTC') if b.scheduled_at else 'immediate' }}</div>
-              <div class="fw-semibold mt-1">{{ b.subject }}</div>
-              <div class="small-meta mt-1">{{ b.recipient_count }} recipient{{ '' if b.recipient_count == 1 else 's' }}</div>
-            </div>
-            <button class="btn btn-soft btn-sm" data-cancel-blast="{{ b.id }}">
-              <i class="fas fa-xmark me-1"></i> Cancel
-            </button>
-          </div>
-          {% endfor %}
-        {% else %}
-        <div class="empty-state" style="border:none; padding:2rem 1rem;">
-          <div class="empty-icon"><i class="fas fa-envelope"></i></div>
-          <h5>No scheduled blasts</h5>
-          <p class="mb-0 small">Create one in the AI builder.</p>
-        </div>
-        {% endif %}
-      </div>
+{% if not posts and not blasts %}
+<div class="empty-state"><h2 class="h5">{{ empty[tab][0] }}</h2><p>{{ empty[tab][1] }}</p><a class="btn btn-soft" href="/compose">New post</a></div>
+{% endif %}
+
+<div class="post-list">
+{% for p in posts %}
+  <article class="card-x post-row"><div class="card-x-body">
+    <p class="post-when">{% if p.scheduled_at %}<time datetime="{{ p.scheduled_at }}" data-local>{{ p.scheduled_at }}</time>{% else %}Posted straight away{% endif %}</p>
+    <div class="post-body">
+      {% if p.image_url %}<img src="{{ p.image_url }}" alt="" loading="lazy">{% elif p.video_url %}<video src="{{ p.video_url }}" preload="metadata" muted playsinline></video>{% endif %}
+      <p>{{ p.text[:240] }}{% if p.text|length > 240 %}&hellip;{% endif %}</p>
     </div>
-  </div>
+    {% if p.note %}<p>{{ p.note }}</p>{% endif %}
+    <ul class="post-channels">
+      {% for c in p.channels %}
+      <li data-state="{{ c.status }}">
+        <i class="{{ icons.get(c.platform, 'fas fa-link') }}" aria-hidden="true"></i>
+        <div><strong>{{ c.account }}</strong> <span class="post-state">{{ c.label }}</span>
+          {% if c.message %}<p>{{ c.message }}</p>{% endif %}
+          {% if c.status == "delivered" %}<button class="btn btn-soft btn-sm" type="button" data-copy="{{ p.text }}">Copy the caption</button>{% endif %}
+        </div>
+        <div class="post-actions">
+          {% if c.url %}<a class="btn btn-soft btn-sm" href="{{ c.url }}" target="_blank" rel="noopener">See the post</a>{% endif %}
+          {% if c.approve_url %}<a class="btn tj-grad-btn btn-sm" href="/posts/{{ p.id }}/tiktok/{{ c.target_id }}">Approve</a>{% endif %}
+          {% if c.code == "reconnect" and c.status == "failed" %}<a class="btn tj-grad-btn btn-sm" href="/connections?connect={{ c.platform }}">Reconnect</a>{% endif %}
+          {% if c.can_retry %}<button class="btn btn-soft btn-sm" type="button" data-retry="{{ p.id }}/targets/{{ c.target_id }}">Try again</button>{% endif %}
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% if p.channels|selectattr("status", "in", ["queued", "needs_approval"])|list %}<button class="btn btn-soft btn-sm" type="button" data-cancel-post="{{ p.id }}">Cancel what has not gone out</button>{% endif %}
+  </div></article>
+{% endfor %}
+{% for b in blasts %}
+  <article class="card-x post-row"><div class="card-x-body">
+    <p class="post-when">Email{% if b.scheduled_at %}, <time datetime="{{ b.scheduled_at.isoformat() }}Z" data-local>{{ b.scheduled_at.strftime('%b %d, %H:%M UTC') }}</time>{% endif %}</p>
+    <p><strong>{{ b.subject }}</strong>, {{ b.recipient_count }} recipient{{ '' if b.recipient_count == 1 else 's' }}</p>
+    {% if b.status == "sending" %}<p>Sending now.</p>{% else %}<button class="btn btn-soft btn-sm" type="button" data-cancel-blast="{{ b.id }}">Cancel email</button>{% endif %}
+  </div></article>
+{% endfor %}
 </div>
 {% endblock %}
 
 {% block scripts %}
 <script>
-document.querySelectorAll('[data-cancel-post]').forEach(btn => {
-  btn.addEventListener('click', async () => {
-    const ok = await TJ.confirm("Cancel this scheduled post? This can't be undone.", {
-      title: 'Cancel scheduled post', okLabel: 'Yes, cancel', danger: true,
-    });
-    if (!ok) return;
-    const id = btn.dataset.cancelPost;
-    const data = await TJ.api.del(`/api/social/posts/${id}/cancel`, { successMsg: 'Cancelled' });
-    if (data) location.reload();
-  });
+document.querySelectorAll('time[data-local]').forEach(t => { t.textContent = new Date(t.dateTime).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}); });
+async function act(btn, ask, call) {
+  if (ask && !await TJ.confirm(ask, { title: 'Are you sure?', okLabel: 'Yes, cancel it', danger: true })) return;
+  const restore = TJ.btnLoading(btn, 'Working…');
+  const data = await call();
+  restore();
+  if (data) location.reload();
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.retry) act(b, null, () => TJ.api.post(`/api/social/posts/${b.dataset.retry}/retry`, {}, { successMsg: 'Sending again' }));
+  if (b.dataset.cancelPost) act(b, "Channels that already have this post keep it.", () => TJ.api.del(`/api/social/posts/${b.dataset.cancelPost}/cancel`, { successMsg: 'Cancelled' }));
+  if (b.dataset.cancelBlast) act(b, "This email will not be sent.", () => TJ.api.del(`/api/email-blasts/${b.dataset.cancelBlast}/cancel`, { successMsg: 'Cancelled' }));
+  if (b.dataset.copy) navigator.clipboard.writeText(b.dataset.copy).then(() => TJ.notify.success('Caption copied'));
 });
-
-document.querySelectorAll('[data-cancel-blast]').forEach(btn => {
-  btn.addEventListener('click', async () => {
-    const ok = await TJ.confirm("Cancel this scheduled email blast? This can't be undone.", {
-      title: 'Cancel scheduled blast', okLabel: 'Yes, cancel', danger: true,
-    });
-    if (!ok) return;
-    const id = btn.dataset.cancelBlast;
-    const data = await TJ.api.del(`/api/email-blasts/${id}/cancel`, { successMsg: 'Cancelled' });
-    if (data) location.reload();
-  });
-});
+if (document.querySelector('[data-state="publishing"], [data-state="processing"]')) setTimeout(() => location.reload(), 20000);
 </script>
 {% endblock %}

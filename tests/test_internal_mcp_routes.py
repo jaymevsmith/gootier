@@ -157,8 +157,8 @@ def test_schedule_post_rejects_a_connection_the_user_does_not_own(client, monkey
     assert resp.json()["detail"]["error"] == "invalid_connections"
 
 
-@patch("routes.internal_routes.publish_to_connections", new_callable=AsyncMock)
-def test_schedule_post_publishes_immediately_when_unscheduled(mock_publish, client, monkeypatch):
+@patch("services.posts.send_now", new_callable=AsyncMock)
+def test_schedule_post_answers_at_once_and_sends_in_the_background(mock_send, client, monkeypatch):
     c, TestingSession = client
     _configure(monkeypatch)
     s = TestingSession()
@@ -174,8 +174,6 @@ def test_schedule_post_publishes_immediately_when_unscheduled(mock_publish, clie
     conn_id = conn.id
     s.close()
 
-    mock_publish.return_value = {conn_id: {"success": True}}
-
     resp = c.post(
         "/internal/mcp/schedule-post",
         json={"email": "jane@example.com", "jhome_sub": "sub-sp2", "email_verified": True,
@@ -183,12 +181,8 @@ def test_schedule_post_publishes_immediately_when_unscheduled(mock_publish, clie
         headers={"X-Internal-Key": "test-mcp-key"},
     )
     assert resp.status_code == 200
-    assert resp.json()["status"] == "published"
-
-    s = TestingSession()
-    post = s.query(SocialPost).filter(SocialPost.id == resp.json()["id"]).first()
-    assert post.status == "published"
-    s.close()
+    assert resp.json()["status"] == "publishing"
+    mock_send.assert_awaited_once_with(resp.json()["id"])
 
 
 def test_schedule_post_works_for_a_trial_tier_client(client, monkeypatch):
