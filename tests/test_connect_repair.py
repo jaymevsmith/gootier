@@ -115,7 +115,7 @@ def test_provider_failure_never_shows_provider_text(web, provider, platform):
 def _google(items):
     def answer(request):
         if "token" in request.url.path:
-            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600})
+            return httpx.Response(200, json={"access_token": "at", "refresh_token": "rt", "expires_in": 3600, "scope": oauth_routes.YT_SCOPES})
         return httpx.Response(200, json={"items": items})
     return answer
 
@@ -172,7 +172,7 @@ def test_request_urls_are_not_logged_by_the_http_library():
 def test_linkedin_without_a_profile_saves_nothing(web, provider, db):
     def answer(request):
         if "accessToken" in request.url.path:
-            return httpx.Response(200, json={"access_token": "at"})
+            return httpx.Response(200, json={"access_token": "at", "scope": "openid,profile,w_member_social"})
         return httpx.Response(401, json={})
     provider(answer)
     r = web.get("/oauth/linkedin/callback", params=_signed(web, "linkedin"))

@@ -25,9 +25,10 @@ import httpx
 from sqlalchemy.orm import Session
 
 from models import MediaJob, SocialConnection, SocialPost  # noqa: F401
+from services.friendly_connect import describe
+from services.meta_graph import GRAPH as GRAPH_API
 
 logger = logging.getLogger("gootier.analytics")
-GRAPH_API = "https://graph.facebook.com/v19.0"
 
 
 def _now_iso() -> str:
@@ -66,7 +67,7 @@ async def fetch_facebook_metrics(conn: SocialConnection, post_id: str) -> Option
                     out["likes"] = sum(int(v) for v in val.values() if isinstance(v, int))
             return out
     except Exception as e:
-        logger.warning("FB metrics fetch failed for %s: %s", post_id, e)
+        logger.warning("FB metrics fetch failed for %s: %s", post_id, describe(e))
         return None
 
 
@@ -97,7 +98,7 @@ async def fetch_instagram_metrics(conn: SocialConnection, media_id: str) -> Opti
             out["engagement"] = out["likes"] + out["comments"] + out["shares"]
             return out
     except Exception as e:
-        logger.warning("IG metrics fetch failed for %s: %s", media_id, e)
+        logger.warning("IG metrics fetch failed for %s: %s", media_id, describe(e))
         return None
 
 
@@ -128,7 +129,7 @@ async def fetch_linkedin_metrics(conn: SocialConnection, ugc_urn: str) -> Option
                 "raw": data,
             }
     except Exception as e:
-        logger.warning("LinkedIn metrics fetch failed for %s: %s", ugc_urn, e)
+        logger.warning("LinkedIn metrics fetch failed for %s: %s", ugc_urn, describe(e))
         return None
 
 

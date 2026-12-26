@@ -1,21 +1,21 @@
-import json
 import logging
 import secrets
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from auth import (
-    get_current_user, hash_password, require_perm, validate_email,
+    create_access_token, get_current_user, require_perm, set_password, set_session_cookie, validate_email,
     validate_password, verify_password,
 )
 from database import get_db
 from models import (
     EmailBlast, SocialConnection, SocialPost, User, log_action,
 )
+from services import connections
 from services.ai_generator import generate_campaign
 from services.media import (
     MEDIA_MODEL_CATALOG, build_image_payload, build_video_payload,
@@ -182,6 +182,7 @@ async def resend_verification(
 @router.post("/profile/password")
 async def change_password(
     payload: PasswordChange,
+    response: Response,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -193,8 +194,9 @@ async def change_password(
     if payload.current_password == payload.new_password:
         raise HTTPException(status_code=400, detail="New password must differ from the current one.")
 
-    user.hashed_password = hash_password(payload.new_password)
+    epoch = set_password(db, user, payload.new_password)
     db.commit()
+    set_session_cookie(response, create_access_token(user.id, epoch))
     log_action(db, user, "PASSWORD_CHANGE", "User", str(user.id))
     return {"ok": True}
 
@@ -216,19 +218,6 @@ async def list_connections(
     ]
 
 
-def _forget_youtube(db: Session, conn: SocialConnection) -> None:
-    """The privacy page promises that stored YouTube data goes after a disconnect:
-    the channel's name and ID, and the video IDs and links of what was published."""
-    conn.account_name, conn.page_id = "YouTube channel", None
-    for post in db.query(SocialPost).filter(SocialPost.user_id == conn.user_id,
-                                            SocialPost.publish_results.isnot(None)):
-        results = json.loads(post.publish_results)
-        entry = results.get(str(conn.id))
-        if entry:
-            results[str(conn.id)] = {k: entry[k] for k in ("success", "platform") if k in entry}
-            post.publish_results = json.dumps(results)
-
-
 @router.delete("/social/connections/{conn_id}")
 async def disconnect(
     conn_id: int,
@@ -240,12 +229,7 @@ async def disconnect(
     ).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found")
-    conn.is_active = False
-    conn.access_token = ""      # NOT NULL column; the privacy page promises the token is gone
-    conn.refresh_token = None
-    if conn.platform == "youtube":
-        _forget_youtube(db, conn)
-    db.commit()
+    await connections.disconnect(db, conn)
     log_action(db, user, "DELETE", "SocialConnection", str(conn.id))
     return {"ok": True}
 

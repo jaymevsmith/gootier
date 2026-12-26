@@ -1,9 +1,14 @@
 """Deletes a customer's account and everything that belongs to it."""
+import logging
+
 from sqlalchemy import delete, inspect, select, text, update
 from sqlalchemy.orm import Session
 
 from database import Base
-from models import User
+from models import MediaFile, User
+from services import file_cleanup
+
+logger = logging.getLogger("gootier.account")
 
 
 def delete_account(db: Session, user: User) -> None:
@@ -15,6 +20,7 @@ def delete_account(db: Session, user: User) -> None:
     processor and the action log stays, without the name.
     """
     user_id = user.id
+    files = [key for (key,) in db.query(MediaFile.storage_key).filter(MediaFile.user_id == user_id)]
     doomed = {"users": select(User.id).where(User.id == user_id)}
     deletes, clears = [], []
     for table in Base.metadata.sorted_tables:                   # parents first
@@ -43,7 +49,15 @@ def delete_account(db: Session, user: User) -> None:
     for table, column, parent in reversed(deletes):
         db.execute(delete(table).where(column.in_(parent)))
     db.execute(delete(User).where(User.id == user_id))
+    for key in files:                           # in the same transaction: no file is ever forgotten
+        file_cleanup.queue(db, key)
     db.commit()
+    if files:
+        try:
+            file_cleanup.sweep(db, keys=files)
+        except Exception as exc:                # the account is gone; the scheduler finishes the files
+            db.rollback()
+            logger.warning("file removal postponed: %s", type(exc).__name__)
 
 
 def _delete_old_ledger(db: Session, user_id: int) -> None:

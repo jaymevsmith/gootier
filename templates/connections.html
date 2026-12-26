@@ -60,8 +60,19 @@
 
 {% if connections %}
 <h5 class="mb-3 mt-4">Your connected accounts</h5>
-<div class="card-x">
-  <table class="table-x">
+<style>
+  /* Phones: stack each account so the reconnect sentence gets the full width. */
+  @media (max-width: 720px) {
+    .conn-table thead { display: none; }
+    .conn-table, .conn-table tbody, .conn-table tr, .conn-table td { display: block; width: 100%; }
+    .table-x.conn-table td { border: 0; padding-top: .35rem; padding-bottom: .35rem; text-align: left !important; }
+    .conn-table tr { padding: .75rem 0; border-bottom: 1px solid var(--border, #e4e7ef); }
+    .conn-table tr:last-child { border-bottom: 0; }
+    .conn-table td.conn-extra { display: none; }
+  }
+</style>
+<div class="card-x" style="overflow-x:auto">
+  <table class="table-x conn-table">
     <thead>
       <tr>
         <th>Platform</th>
@@ -80,9 +91,18 @@
             <i class="{{ meta.icon }} me-1" style="color: {{ meta.color }};"></i>{{ meta.label }}
           </span>
         </td>
-        <td>{{ c.account_name }}</td>
-        <td class="small-meta font-monospace">{{ c.page_id or '—' }}</td>
-        <td class="small-meta">{{ c.created_at.strftime('%Y-%m-%d') }}</td>
+        <td>{{ c.account_name }}
+          {% if c.status == 'needs_reconnect' %}
+          <div class="mt-1"><span class="hl hl-warning">Reconnect needed</span></div>
+          {# status_reason is a code, never something to print #}
+          <div class="mt-1" style="font-size:1rem; line-height:1.5;">
+            {% if c.status_reason == 'expired' %}Your sign-in for this account has ended. Choose &ldquo;Sign in with {{ meta.label }}&rdquo; above to connect it again, so your posts can go out.
+            {% else %}This account needs signing in again. Choose &ldquo;Sign in with {{ meta.label }}&rdquo; above, so your posts can go out.{% endif %}
+          </div>
+          {% endif %}
+        </td>
+        <td class="conn-extra small-meta font-monospace">{{ c.page_id or '—' }}</td>
+        <td class="conn-extra small-meta">{{ c.created_at.strftime('%Y-%m-%d') }}</td>
         <td class="text-end">
           <button class="btn btn-soft btn-sm" data-disconnect="{{ c.id }}">
             <i class="fas fa-plug-circle-xmark me-1"></i> Disconnect

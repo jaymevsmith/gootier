@@ -9,12 +9,13 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
 from auth import (
-    COOKIE_NAME, create_access_token, hash_password, set_session_cookie,
-    validate_email, validate_password, validate_username, verify_password,
+    COOKIE_NAME, create_access_token, get_current_user_optional, hash_password, set_password,
+    set_session_cookie, validate_email, validate_password, validate_username, verify_password,
 )
 from database import get_db
 from display import install_filters
 from models import HandoffToken, User, log_action
+from services.account_reclaim import reclaim
 from services.affiliates import affiliates
 from services.csrf import get_or_create_token, verify_csrf
 from services.email_utils import send_email_verification, send_password_reset
@@ -83,7 +84,7 @@ async def login_submit(
             status_code=403,
         )
 
-    token = create_access_token(user.id)
+    token = create_access_token(user.id, user.session_epoch)
     response = signed_in_redirect(request)
     set_session_cookie(response, token)
     set_flash(response, "success", f"Welcome back, {user.nickname or user.username}!")
@@ -120,7 +121,7 @@ def sso_consume(request: Request, token: str = "", db: Session = Depends(get_db)
     if burned != 1:
         return RedirectResponse(url="/login?error=sso", status_code=303)
 
-    session_token = create_access_token(user.id)
+    session_token = create_access_token(user.id, user.session_epoch)
     response = signed_in_redirect(request)
     response.headers["Cache-Control"] = "no-store"
     set_session_cookie(response, session_token)
@@ -254,40 +255,66 @@ def _validate_verify_token(db: Session, token: str):
     return user
 
 
+def _verify_page(request: Request, token: str, user, viewer, error: str = None):
+    """The confirm step. A link alone must not confirm: whoever registered the
+    account chose its password, and may not be the person reading this email.
+    So the browser has to be signed in to the account, or give its password."""
+    valid = user is not None
+    return templates.TemplateResponse(
+        request, "verify_email.html",
+        {"error": error if valid else "This verification link is invalid or has expired.",
+         "token": token if valid else "", "done": False, "email": user.email if valid else "",
+         "ask_password": valid and not (viewer and viewer.id == user.id),
+         # A linked account already belongs to a known person: no takeover.
+         "can_take_over": valid and user.is_active and not user.jhome_sub,
+         "csrf_token": get_or_create_token(request)},
+        status_code=200 if valid and not error else 400,
+    )
+
+
 @router.get("/verify-email")
 async def verify_email_page(request: Request, token: str = "",
-                              db: Session = Depends(get_db)):
+                              db: Session = Depends(get_db),
+                              viewer: Optional[User] = Depends(get_current_user_optional)):
+    return _verify_page(request, token, _validate_verify_token(db, token), viewer)
+
+
+@router.post("/verify-email/not-me")
+async def verify_email_not_me(
+    request: Request,
+    token: str = Form(...),
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(verify_csrf),
+):
+    """The owner of the address did not make this account. The link proves the
+    address, so hand it to them emptied and let them choose a password."""
     user = _validate_verify_token(db, token)
-    if not user:
-        return templates.TemplateResponse(
-            request, "verify_email.html",
-            {"error": "This verification link is invalid or has expired.",
-             "token": "", "done": False, "email": "",
-             "csrf_token": get_or_create_token(request)},
-            status_code=400,
-        )
-    return templates.TemplateResponse(request, "verify_email.html",
-                                       {"error": None, "token": token,
-                                        "done": False, "email": user.email,
-                                        "csrf_token": get_or_create_token(request)})
+    if not user or not user.is_active or user.jhome_sub or not reclaim(db, user, proof="Email link"):
+        return _verify_page(request, "", None, None)
+    reset = secrets.token_urlsafe(32)
+    user.reset_token = reset
+    user.reset_token_expires_at = datetime.utcnow() + timedelta(minutes=RESET_TOKEN_TTL_MINUTES)
+    db.commit()
+    response = RedirectResponse(url=f"/reset-password?token={reset}", status_code=303)
+    response.delete_cookie(COOKIE_NAME)
+    return response
 
 
 @router.post("/verify-email")
 async def verify_email_submit(
     request: Request,
     token: str = Form(...),
+    password: str = Form(default=""),
     db: Session = Depends(get_db),
     _csrf: None = Depends(verify_csrf),
+    viewer: Optional[User] = Depends(get_current_user_optional),
 ):
     user = _validate_verify_token(db, token)
     if not user:
-        return templates.TemplateResponse(
-            request, "verify_email.html",
-            {"error": "This verification link is invalid or has expired.",
-             "token": "", "done": False, "email": "",
-             "csrf_token": get_or_create_token(request)},
-            status_code=400,
-        )
+        return _verify_page(request, "", None, None)
+    if not (viewer and viewer.id == user.id) and not verify_password(password, user.hashed_password):
+        return _verify_page(request, token, user, viewer,
+                            error="Enter the password for this account to confirm it.")
 
     user.is_verified = True
     user.verify_token = None
@@ -296,7 +323,7 @@ async def verify_email_submit(
     log_action(db, user, "EMAIL_VERIFIED", "User", str(user.id))
 
     # Auto-login after successful verification.
-    access = create_access_token(user.id)
+    access = create_access_token(user.id, user.session_epoch)
     response = templates.TemplateResponse(
         request, "verify_email.html",
         {"error": None, "token": "", "done": True, "email": user.email,
@@ -397,6 +424,7 @@ async def reset_password_submit(
     password: str = Form(...),
     db: Session = Depends(get_db),
     _csrf: None = Depends(verify_csrf),
+    viewer: Optional[User] = Depends(get_current_user_optional),
 ):
     user = _validate_reset_token(db, token)
     if not user:
@@ -416,12 +444,14 @@ async def reset_password_submit(
             status_code=400,
         )
 
-    user.hashed_password = hash_password(password)
-    user.reset_token = None
-    user.reset_token_expires_at = None
+    signed_in_here = viewer is not None and viewer.id == user.id
+    epoch = set_password(db, user, password)
     db.commit()
     log_action(db, user, "PASSWORD_RESET", "User", str(user.id))
 
-    return templates.TemplateResponse(request, "reset_password.html",
-                                       {"error": None, "token": "", "done": True,
-                                        "csrf_token": get_or_create_token(request)})
+    response = templates.TemplateResponse(request, "reset_password.html",
+                                          {"error": None, "token": "", "done": True,
+                                           "csrf_token": get_or_create_token(request)})
+    if signed_in_here:
+        set_session_cookie(response, create_access_token(user.id, epoch))
+    return response

@@ -12,3 +12,6 @@ venv/
 dist/
 build/
 .worktrees/
+
+# Customers' media when running without a bucket
+.media/

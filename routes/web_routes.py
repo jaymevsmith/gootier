@@ -11,8 +11,9 @@ from sqlalchemy.orm import Session
 from auth import COOKIE_NAME, get_current_user_optional
 from database import get_db
 from display import connect_ai_config, install_filters
-from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
+from models import DataDeletionRequest, EmailBlast, MediaJob, SocialConnection, SocialPost, User
 from services.account_deletion import delete_account
+from services.connections import disconnect
 from services.csrf import get_or_create_token, verify_csrf
 from services.env_config import get_env
 from services.flash import set_flash
@@ -41,8 +42,11 @@ async def root(request: Request, user: User = Depends(get_current_user_optional)
 
 
 @router.get("/data-deletion", include_in_schema=False)
-async def data_deletion_page(request: Request, user: User = Depends(get_current_user_optional)):
-    return templates.TemplateResponse(request, "data_deletion.html", {"user": user})
+async def data_deletion_page(request: Request, code: str = "", user: User = Depends(get_current_user_optional),
+                             db: Session = Depends(get_db)):
+    """Instructions, plus the status of one request made through Facebook."""
+    done = db.query(DataDeletionRequest).filter(DataDeletionRequest.code == code).first() if code else None
+    return templates.TemplateResponse(request, "data_deletion.html", {"user": user, "code": code, "done": done})
 
 
 @router.post("/profile/delete", include_in_schema=False)
@@ -61,6 +65,8 @@ async def delete_my_account(
     if user.has_role("admin"):
         set_flash(back, "error", "Administrator accounts cannot be deleted here.")
         return back
+    for conn in db.query(SocialConnection).filter(SocialConnection.user_id == user.id).all():
+        await disconnect(db, conn)
     delete_account(db, user)
     response = RedirectResponse(url="/", status_code=303)
     response.delete_cookie(COOKIE_NAME, path="/")

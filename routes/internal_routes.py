@@ -23,6 +23,7 @@ from auth import hash_password
 from database import get_db
 from models import EmailBlast, HandoffToken, SocialConnection, SocialPost, User, log_action
 from routes.oauth_routes import _unique_username_from_email
+from services.account_reclaim import reclaim
 from services.ai_generator import generate_campaign
 from services.env_config import get_env
 from services.email_utils import send_blast_email
@@ -142,7 +143,11 @@ def resolve_or_create_gootier_user(
         log.warning("mcp identity refused: caller did not assert email_verified for user %s", user.id)
         raise HTTPException(status_code=409, detail={"error": "unverified_caller_email"})
 
-    if user is None and jhome_sub:
+    if user is not None and user.has_role("admin"):
+        log.warning("mcp identity refused: user %s has platform admin access", user.id)
+        raise HTTPException(status_code=403, detail={"error": "admin_account_not_supported"})
+
+    if jhome_sub and (user is None or not user.jhome_sub):
         existing_sub_holder = db.query(User).filter(User.jhome_sub == jhome_sub).first()
         if existing_sub_holder is not None:
             log.warning(
@@ -151,6 +156,17 @@ def resolve_or_create_gootier_user(
                 jhome_sub, existing_sub_holder.id,
             )
             raise HTTPException(status_code=409, detail={"error": "linked_elsewhere"})
+
+    # An address nobody proved: whoever typed it in may not be its owner. A
+    # caller that names the person takes the account over, emptied; one that
+    # does not (no sign-in id) is not handed it at all.
+    if user is not None and not user.is_verified and not user.jhome_sub:
+        if not jhome_sub:
+            log.warning("mcp identity refused: user %s is unverified and the caller has no sign-in id", user.id)
+            raise HTTPException(status_code=409, detail={
+                "error": "unverified_account",
+                "message": "Verify your email address in Gootier first, then try again."})
+        reclaim(db, user, proof="Backoffice", jhome_sub=jhome_sub)
 
     if user is None:
         user = _create_user(db, email, jhome_sub, name)
@@ -169,10 +185,6 @@ def resolve_or_create_gootier_user(
             user.id, jhome_sub, user.jhome_sub,
         )
         raise HTTPException(status_code=409, detail={"error": "linked_elsewhere"})
-
-    if user.has_role("admin"):
-        log.warning("mcp identity refused: user %s has platform admin access", user.id)
-        raise HTTPException(status_code=403, detail={"error": "admin_account_not_supported"})
 
     if user.jhome_sub and link_wallet:
         try:

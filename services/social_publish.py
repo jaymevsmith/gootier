@@ -5,8 +5,7 @@ from typing import Dict, List, Optional
 import httpx
 
 from models import SocialConnection
-
-GRAPH_API = "https://graph.facebook.com/v19.0"
+from services.meta_graph import GRAPH as GRAPH_API
 
 
 async def publish_facebook_page(conn: SocialConnection, content: str,
@@ -334,7 +333,10 @@ async def publish_to_connections(connections: List[SocialConnection], content: s
                                   video_url: Optional[str] = None) -> Dict[int, Dict]:
     results: Dict[int, Dict] = {}
     for conn in connections:
-        if conn.platform == "facebook":
+        if conn.status == "needs_reconnect":
+            results[conn.id] = {"success": False, "platform": conn.platform,
+                                "error": "Reconnect this account on the Connections page, then post again."}
+        elif conn.platform == "facebook":
             results[conn.id] = await publish_facebook_page(
                 conn, content, link_url=link_url, image_url=image_url, video_url=video_url,
             )

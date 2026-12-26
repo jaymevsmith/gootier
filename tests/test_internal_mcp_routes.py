@@ -535,7 +535,7 @@ def test_402_for_unlinked_caller_points_at_gootier(client, monkeypatch):
     _configure(monkeypatch, APP_URL="https://gootier.example/",
                BACKOFFICE_BILLING_URL="https://backoffice.example/billing")
     s = TestingSession()
-    s.add(User(username="jane", email="jane@example.com", hashed_password="x", role="client"))
+    s.add(User(username="jane", email="jane@example.com", hashed_password="x", role="client", is_verified=True))
     s.commit()
     s.close()
     monkeypatch.setattr("services.token_wallet._client", lambda: _FakeWalletClient(0))

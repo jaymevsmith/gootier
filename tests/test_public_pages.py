@@ -187,7 +187,8 @@ def test_deletion_clears_every_table_with_foreign_keys_enforced(site, db, test_e
     from datetime import datetime
     from services import token_wallet
     from database import Base
-    from models import CampaignContext, EmailBlast, EnvConfig, HandoffToken, MediaAsset
+    from models import (CampaignContext, EmailBlast, EnvConfig, HandoffToken, MediaAsset, MediaFile,
+                        MediaUploadLink)
 
     # The shared wallet is not Gootier's to delete.
     monkeypatch.setattr(token_wallet, "_client", lambda: pytest.fail("deletion called the Token Service"))
@@ -203,6 +204,13 @@ def test_deletion_clears_every_table_with_foreign_keys_enforced(site, db, test_e
                     EnvConfig(key=f"K_{owner.username}", updated_by_id=owner.id, updated_by_name=owner.username)):
             db.add(row)
             db.commit()
+        media = MediaFile(user_id=owner.id, public_token=owner.username, storage_key="k", kind="image",
+                          mime_type="image/jpeg", ext="jpg", size_bytes=1, source="upload")
+        db.add(media)
+        db.commit()
+        db.add(MediaUploadLink(user_id=owner.id, token_hash=owner.username, expires_at=datetime(2030, 1, 1),
+                               media_file_id=media.id))
+        db.commit()
     gone = ann.id
     log_action(db, bob, "ADMIN_UPDATE", "User", str(gone), detail="@ann: role=client")
     sign_in(site, ann)

@@ -8,6 +8,7 @@ from database import SessionLocal
 from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
 from services.blast_billing import debit_sent
 from services.email_utils import send_blast_email
+from services.friendly_connect import describe
 from services.handoff import reap_expired_tokens
 from services.social_publish import publish_to_connections
 
@@ -65,8 +66,10 @@ async def _publish_post(db, post: SocialPost) -> None:
         post.image_url = image_url
     if video_url and video_url != post.video_url:
         post.video_url = video_url
+    for gone in set(conn_ids) - {c.id for c in connections}:     # disconnected since it was scheduled
+        results[gone] = {"success": False, "error": "This account is no longer connected."}
     successes = sum(1 for r in results.values() if r.get("success"))
-    if successes == len(connections):
+    if successes == len(results):
         post.status = "published"
     elif successes > 0:
         post.status = "partial"
@@ -161,7 +164,7 @@ async def _refresh_recent_analytics() -> None:
             try:
                 await fetch_post_metrics(db, post)
             except Exception as e:
-                logger.warning("analytics refresh failed for post %s: %s", post.id, e)
+                logger.warning("analytics refresh failed for post %s: %s", post.id, describe(e))
     finally:
         db.close()
 
@@ -192,12 +195,32 @@ def _cleanup_expired_handoff_tokens() -> None:
         db.close()
 
 
+def _connection_expiry_pass() -> None:
+    from services.connections import expiry_pass
+    db = SessionLocal()
+    try:
+        expiry_pass(db)
+    finally:
+        db.close()
+
+
+def _file_deletion_pass() -> None:
+    from services.file_cleanup import sweep
+    db = SessionLocal()
+    try:
+        sweep(db)
+    finally:
+        db.close()
+
+
 async def scheduler_loop() -> None:
     logger.info("Gootier scheduler loop starting")
     tick = 0
     ANALYTICS_EVERY_TICKS = 10        # 10 min when INTERVAL_SECONDS=60
     ONBOARDING_EVERY_TICKS = 60 * 12  # 12 hours (the daily-ish cadence is fine — preconditions are idempotent)
     HANDOFF_REAP_EVERY_TICKS = 60 * 12  # 12 hours — retention window is 1 day, no need to run often
+    CONNECTIONS_EVERY_TICKS = 60 * 24   # daily, and once at every start
+    FILES_EVERY_TICKS = 15              # stored files that could not be removed; also at every start
     while True:
         tick += 1
         try:
@@ -207,6 +230,10 @@ async def scheduler_loop() -> None:
                 await _refresh_recent_analytics()
             if tick % ONBOARDING_EVERY_TICKS == 0:
                 _process_onboarding_drip()
+            if tick % CONNECTIONS_EVERY_TICKS == 1:
+                _connection_expiry_pass()
+            if tick % FILES_EVERY_TICKS == 1:
+                _file_deletion_pass()
             if tick % HANDOFF_REAP_EVERY_TICKS == 0:
                 _cleanup_expired_handoff_tokens()
         except Exception as e:
