@@ -26,6 +26,7 @@ from models import SocialConnection, User, log_action
 from services.env_config import get_env
 from services.flash import set_flash
 from services.friendly_connect import ConnectProblem, describe, friendly, reason_for_error
+from services.next_page import signed_in_redirect
 
 router = APIRouter(prefix="/oauth")
 logger = logging.getLogger("gootier.connect")
@@ -740,7 +741,7 @@ async def google_auth_callback(
         return _google_auth_fail(request, "This account is disabled.")
 
     token = create_access_token(user.id)
-    response = RedirectResponse(url="/dashboard", status_code=303)
+    response = signed_in_redirect(request)
     set_session_cookie(response, token)
     response.delete_cookie(GOOGLE_STATE_COOKIE, path="/oauth/google")
     set_flash(

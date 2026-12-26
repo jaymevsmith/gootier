@@ -1,0 +1,37 @@
+{% extends "public_base.html" %}
+{% block title %}Gootier &middot; Plan and schedule your social posts{% endblock %}
+
+{% block page_header %}
+<section class="home-hero">
+  <h1>Write it once. Publish now or later.</h1>
+  <p class="home-lede">Gootier plans, schedules and publishes your posts to LinkedIn. Facebook, Instagram, YouTube and TikTok are coming soon.</p>
+  <div class="home-actions">
+    <a class="btn tj-grad-btn" href="/signup">Create your account</a>
+    <a class="btn btn-soft" href="/login">Sign in</a>
+  </div>
+</section>
+{% endblock %}
+
+{% block content %}
+<section class="home-section">
+  <h2>How it works</h2>
+  <ol class="home-steps">
+    <li><h3>Connect your account</h3><p>Sign in on LinkedIn's own page and allow Gootier to post. We never see your password.</p></li>
+    <li><h3>Write your post</h3><p>Write your text, add a link if you like, and pick where it should go.</p></li>
+    <li><h3>Post now, or pick a time</h3><p>Schedule a single post or a whole campaign and see what is coming on one calendar.</p></li>
+    <li><h3>See what happened</h3><p>Your calendar shows the status of each scheduled post.</p></li>
+  </ol>
+</section>
+
+<section class="home-section">
+  <h2>What Gootier does with each account</h2>
+  <dl class="home-platforms">
+    <div><dt><i class="fab fa-linkedin" aria-hidden="true"></i>LinkedIn</dt><dd>Publishes text posts and links to your profile. Pictures and videos are coming soon.</dd></div>
+    <div><dt><i class="fab fa-facebook" aria-hidden="true"></i>Facebook</dt><dd><strong>Coming soon.</strong> Will publish posts, pictures and videos to your Pages.</dd></div>
+    <div><dt><i class="fab fa-instagram" aria-hidden="true"></i>Instagram</dt><dd><strong>Coming soon.</strong> Will publish pictures and Reels to your professional account.</dd></div>
+    <div><dt><i class="fab fa-youtube" aria-hidden="true"></i>YouTube</dt><dd><strong>Coming soon.</strong> Will upload your videos to your channel as public videos.</dd></div>
+    <div><dt><i class="fab fa-tiktok" aria-hidden="true"></i>TikTok</dt><dd><strong>Coming soon.</strong> Will send your video to TikTok, where you finish and post it.</dd></div>
+  </dl>
+  <p>You can disconnect any account at any time, and Gootier forgets its access straight away. Read the <a href="/privacy">Privacy Policy</a>, the <a href="/terms">Terms</a>, and <a href="/data-deletion">how to delete your data</a>.</p>
+</section>
+{% endblock %}

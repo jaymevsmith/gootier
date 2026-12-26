@@ -12,9 +12,24 @@
 {% endblock %}
 
 {% block content %}
-<div class="row g-4">
-  <div class="col-lg-4">
-    <div class="card-x">
+{% set tabs = [('overview', 'Overview'), ('details', 'Your details'), ('password', 'Password'), ('delete', 'Delete my account')] %}
+{% set tab = request.query_params.get('tab') %}
+{% if tab not in ['overview', 'details', 'password', 'delete'] %}{% set tab = 'overview' %}{% endif %}
+<div class="profile-page">
+<div id="tabs-mark" aria-hidden="true"></div>
+<div class="tabs-x">
+  <div class="tabs-x-list" role="tablist" aria-label="Profile sections">
+    {% for key, label in tabs %}
+    <a href="/profile?tab={{ key }}" role="tab" id="tab-{{ key }}" data-tab="{{ key }}" aria-controls="panel-{{ key }}"
+       aria-selected="{{ 'true' if tab == key else 'false' }}" tabindex="{{ 0 if tab == key else -1 }}">{{ label }}</a>
+    {% endfor %}
+  </div>
+</div>
+
+<section class="profile-panel" role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" {% if tab != 'overview' %}hidden{% endif %}>
+  <div class="row g-4">
+    <div class="col-md-6">
+    <div class="card-x h-100">
       <div class="card-x-body text-center">
         <div class="user-avatar mx-auto mb-3" style="width:72px; height:72px; font-size:1.6rem;">
           {{ (user.nickname[:1] if user.nickname else user.username[:1])|upper }}
@@ -39,9 +54,19 @@
           <span>{{ connections_count }}</span>
         </div>
       </div>
+      <div class="card-x-footer d-flex align-items-center gap-3">
+        <div>
+          <div class="fw-semibold">Sign out of this device</div>
+          <div class="text-muted small">You can sign back in any time.</div>
+        </div>
+        <a href="/logout" class="btn btn-soft ms-auto flex-shrink-0">
+          <i class="fas fa-arrow-right-from-bracket me-2"></i>Sign out
+        </a>
+      </div>
     </div>
-
-    <div class="card-x mt-3">
+    </div>
+    <div class="col-md-6">
+    <div class="card-x h-100">
       <div class="card-x-header">
         <h6><i class="fas fa-credit-card me-2 text-muted"></i>Tokens</h6>
       </div>
@@ -52,9 +77,11 @@
         <a href="/billing" class="btn btn-soft w-100">View tokens &rarr;</a>
       </div>
     </div>
+    </div>
   </div>
+</section>
 
-  <div class="col-lg-8">
+<section class="profile-panel profile-narrow" role="tabpanel" id="panel-details" aria-labelledby="tab-details" {% if tab != 'details' %}hidden{% endif %}>
     <div class="card-x">
       <div class="card-x-header">
         <h6><i class="fas fa-id-card me-2 text-muted"></i>Personal info</h6>
@@ -88,8 +115,10 @@
         </form>
       </div>
     </div>
+</section>
 
-    <div class="card-x mt-4">
+<section class="profile-panel profile-narrow" role="tabpanel" id="panel-password" aria-labelledby="tab-password" {% if tab != 'password' %}hidden{% endif %}>
+    <div class="card-x">
       <div class="card-x-header">
         <h6><i class="fas fa-lock me-2 text-muted"></i>Password</h6>
       </div>
@@ -110,29 +139,57 @@
         </form>
       </div>
     </div>
+</section>
 
-    <div class="card-x mt-4" style="border-color: rgba(239,68,68,.25);">
-      <div class="card-x-header">
-        <h6 style="color: var(--g-danger);"><i class="fas fa-triangle-exclamation me-2"></i>Danger zone</h6>
-      </div>
-      <div class="card-x-body">
-        <div class="d-flex align-items-center">
-          <div>
-            <div class="fw-semibold">Sign out of this device</div>
-            <div class="text-muted small">You can sign back in any time.</div>
-          </div>
-          <a href="/logout" class="btn btn-soft ms-auto" style="color: var(--g-danger);">
-            <i class="fas fa-arrow-right-from-bracket me-2"></i>Sign out
-          </a>
-        </div>
-      </div>
-    </div>
+<section class="profile-panel profile-narrow" role="tabpanel" id="panel-delete" aria-labelledby="tab-delete" {% if tab != 'delete' %}hidden{% endif %}>
+<div class="card-x" style="border-color: rgba(239,68,68,.35);">
+  <div class="card-x-header"><h6>Delete my account</h6></div>
+  <div class="card-x-body">
+    <p>This removes your profile, connected accounts, posts, uploads and drafts straight away. It cannot be undone.
+  Files made with, or added to, the AI media tools may remain on that provider's servers.</p>
+    <form method="post" action="/profile/delete">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="form-label" for="delete-confirm">Type DELETE to confirm</label>
+      <input class="form-control mb-3" id="delete-confirm" name="confirm" autocomplete="off" required pattern="DELETE">
+      <button type="submit" class="btn btn-danger">Delete my account</button>
+    </form>
   </div>
+</div>
+</section>
 </div>
 {% endblock %}
 
 {% block scripts %}
 <script>
+(function () {
+  const tabs = Array.from(document.querySelectorAll('[role="tab"][data-tab]'));
+  function show(tab) {
+    tabs.forEach((t) => {
+      const on = t === tab;
+      t.setAttribute('aria-selected', on);
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById('panel-' + t.dataset.tab).hidden = !on;
+    });
+    history.replaceState(null, '', '/profile?tab=' + tab.dataset.tab);
+    tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  document.querySelector('[role="tab"][aria-selected="true"]').scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  new IntersectionObserver(([mark]) => {
+    document.querySelector('.tabs-x').classList.toggle('is-stuck', mark.boundingClientRect.top < 0);
+  }, { threshold: [0, 1] }).observe(document.getElementById('tabs-mark'));
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', (e) => { e.preventDefault(); show(tab); });
+    tab.addEventListener('keydown', (e) => {
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1, ' ': i }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      const next = tabs[(to + tabs.length) % tabs.length];
+      show(next);
+      next.focus();
+    });
+  });
+})();
+
 document.getElementById('profile-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const form = e.target;

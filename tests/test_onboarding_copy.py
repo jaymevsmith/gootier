@@ -27,3 +27,18 @@ def test_welcome_email_has_no_trial_copy(monkeypatch):
     onboarding.send_welcome_email(_user())
     for blob in sent.values():
         assert not BANNED.search(blob), blob
+
+
+def test_welcome_email_lists_only_linkedin_as_connectable(monkeypatch):
+    from types import SimpleNamespace
+
+    from services import onboarding
+
+    sent = {}
+    monkeypatch.setattr(onboarding, "_send_one", lambda to, subject, text, html: sent.update(html=html) or True)
+    monkeypatch.setattr(onboarding, "_app_url", lambda: "https://gootier.example.test")
+    onboarding.send_welcome_email(SimpleNamespace(email="a@example.test", nickname="A", username="a"))
+
+    assert "Connect your LinkedIn account" in sent["html"]
+    assert "Facebook, Instagram, YouTube and TikTok are coming soon" in sent["html"]
+    assert " X," not in sent["html"]
