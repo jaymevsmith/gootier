@@ -187,7 +187,7 @@ def test_deletion_clears_every_table_with_foreign_keys_enforced(site, db, test_e
     from datetime import datetime
     from services import token_wallet
     from database import Base
-    from models import (CampaignContext, EmailBlast, EnvConfig, HandoffToken, MediaAsset, MediaFile,
+    from models import (CampaignContext, ConnectFailure, EmailBlast, EnvConfig, HandoffToken, MediaAsset, MediaFile,
                         MediaUploadLink)
 
     # The shared wallet is not Gootier's to delete.
@@ -200,6 +200,7 @@ def test_deletion_clears_every_table_with_foreign_keys_enforced(site, db, test_e
         for row in (MediaAsset(user_id=owner.id, name="n", file_url="u"),
                     EmailBlast(user_id=owner.id, subject="s", body_html="b", recipient_list="a@b.co"),
                     CampaignContext(user_id=owner.id, name="n", plan_text="p"),
+                    ConnectFailure(user_id=owner.id, platform="youtube", reason="cancelled"),
                     HandoffToken(user_id=owner.id, token_hash=owner.username, expires_at=datetime(2030, 1, 1)),
                     EnvConfig(key=f"K_{owner.username}", updated_by_id=owner.id, updated_by_name=owner.username)):
             db.add(row)

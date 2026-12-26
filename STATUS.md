@@ -1,6 +1,6 @@
 ---
 phase: testing
-milestone: "2026-12-24: social connection repair LIVE (PR 24); public pages (PR 25) and uploads next. | own logo LIVE. | Tokens only, no plans: all 11 tasks built, PR open, awaiting Token Service PR #96 + operator steps (2026-12-19)"
+milestone: "2026-12-25: motion direction in campaigns, video planner and video prompts. | 2026-12-24: social connection repair (PR 24) and public pages (PR 25) LIVE; uploads (PR 26) wait for the storage bucket. | own logo LIVE. | Tokens only, no plans: all 11 tasks built, PR open, awaiting Token Service PR #96 + operator steps (2026-12-19)"
 progress: 90
 tags: [fastapi, sqlalchemy, stripe, fal-ai, anthropic]
 connects_to:

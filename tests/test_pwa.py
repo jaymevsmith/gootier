@@ -85,3 +85,15 @@ def test_the_icons_are_the_size_they_claim():
         w, h = _png_size(static / icon["src"].removeprefix("/static/"))
         assert f"{w}x{h}" == icon["sizes"]
     assert _png_size(static / "icons" / "apple-touch-icon.png") == (180, 180)
+
+
+def test_stylesheets_and_scripts_carry_the_cache_version():
+    """The service worker serves /static cache-first. Without the version in the address, new
+    pages were drawn with an old stylesheet (the public links dropped below the logo)."""
+    worker = (TEMPLATES.parent / "static" / "sw.js").read_text()
+    version = re.search(r'CACHE_VERSION = "gootier-v(\d+)"', worker).group(1)
+    linked = [(t.name, url) for t in TEMPLATES.glob("*.html")
+              for url in re.findall(r'(?:href|src)="(/static/(?:css|js)/[^"]+)"', t.read_text())]
+    assert linked
+    assert [(name, url) for name, url in linked if not url.endswith(f"?v={version}")] == []
+    assert all(u.endswith(f"?v={version}") for u in re.findall(r'"(/static/css/[^"]+)"', worker))

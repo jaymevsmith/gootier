@@ -18,6 +18,7 @@ from services.csrf import get_or_create_token, verify_csrf
 from services.env_config import get_env
 from services.flash import set_flash
 from services.next_page import sign_in_first
+from services.platform_cards import cards
 
 router = APIRouter()
 templates = install_filters(Jinja2Templates(directory="templates"))
@@ -146,10 +147,11 @@ async def dashboard(
         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
     ).count()
     pending_posts = db.query(SocialPost).filter(
-        SocialPost.user_id == user.id, SocialPost.status == "pending",
+        SocialPost.user_id == user.id, SocialPost.status.in_(("pending", "publishing")),
     ).count()
     pending_blasts = db.query(EmailBlast).filter(
-        EmailBlast.user_id == user.id, EmailBlast.status == "pending",
+        EmailBlast.user_id == user.id,
+        ((EmailBlast.status == "pending") & EmailBlast.scheduled_at.isnot(None)) | (EmailBlast.status == "sending"),
     ).count()
     from datetime import timedelta
     from services.analytics import summarise_metrics
@@ -193,21 +195,8 @@ async def connections_page(
 ):
     if not user:
         return sign_in_first(request)
-    items = db.query(SocialConnection).filter(
-        SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
-    ).all()
-    # Tell the template which OAuth flows are configured so we can grey out
-    # the rest (with a hint pointing the admin at /admin/env).
-    from services.env_config import get_env
-    platform_status = {
-        "meta_configured":     bool(get_env("META_APP_ID")),
-        "linkedin_configured": bool(get_env("LINKEDIN_CLIENT_ID")),
-        "tiktok_configured":   bool(get_env("TIKTOK_CLIENT_KEY")),
-        "youtube_configured":  bool(get_env("YOUTUBE_CLIENT_ID")),
-    }
     return templates.TemplateResponse(request, "connections.html", _ctx(
-        user, connections=items, platform_status=platform_status,
-    ))
+        user, platforms=cards(db, user), wanted=request.query_params.get("connect", "")))
 
 
 @router.get("/compose")
@@ -229,25 +218,6 @@ async def ai_builder_page(request: Request, user: User = Depends(get_current_use
     if not user:
         return sign_in_first(request)
     return templates.TemplateResponse(request, "ai_builder.html", _ctx(user))
-
-
-@router.get("/scheduled")
-async def scheduled_page(
-    request: Request,
-    user: User = Depends(get_current_user_optional),
-    db: Session = Depends(get_db),
-):
-    if not user:
-        return sign_in_first(request)
-    posts = db.query(SocialPost).filter(
-        SocialPost.user_id == user.id, SocialPost.status == "pending",
-    ).order_by(SocialPost.scheduled_at.asc()).all()
-    blasts = db.query(EmailBlast).filter(
-        EmailBlast.user_id == user.id, EmailBlast.status == "pending",
-    ).order_by(EmailBlast.scheduled_at.asc()).all()
-    return templates.TemplateResponse(request, "scheduled.html", _ctx(
-        user, posts=posts, blasts=blasts,
-    ))
 
 
 @router.get("/calendar/{token}.ics")

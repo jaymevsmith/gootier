@@ -1,141 +1,50 @@
 {% extends "base.html" %}
 {% block title %}Connections &middot; Gootier{% endblock %}
-
 {% block page_header %}
-<div class="page-header-row">
-  <div>
-    <div class="eyebrow">Channels</div>
-    <h1>Connected accounts</h1>
-    <p class="lede">Sign in to your social channels to grant Gootier permission to post on your behalf.</p>
-  </div>
-</div>
+<div class="page-header-row"><div>
+  <h1>Connected accounts</h1>
+  <p class="lede">Sign in on each platform's own page and choose what Gootier may post to. We never see your password.</p>
+</div></div>
 {% endblock %}
-
 {% block content %}
-{% set platform_meta = {
-  'facebook':  {'icon': 'fab fa-facebook',  'color': '#1877f2', 'label': 'Facebook Page'},
-  'instagram': {'icon': 'fab fa-instagram', 'color': '#E1306C', 'label': 'Instagram'},
-  'linkedin':  {'icon': 'fab fa-linkedin',  'color': '#0A66C2', 'label': 'LinkedIn'},
-  'tiktok':    {'icon': 'fab fa-tiktok',    'color': '#000000', 'label': 'TikTok'},
-  'youtube':   {'icon': 'fab fa-youtube',   'color': '#FF0000', 'label': 'YouTube'},
-} %}
-
-<div class="row g-3 mb-4">
-  {% for p in [
-    ('facebook',  'meta_configured',     '/oauth/facebook/start', None),
-    ('instagram', 'meta_configured',     '/oauth/facebook/start', 'Connects together with Facebook (one Meta app).'),
-    ('linkedin',  'linkedin_configured', '/oauth/linkedin/start', None),
-    ('tiktok',    'tiktok_configured',   '/oauth/tiktok/start',   'TikTok posts land in the in-app inbox for the user to publish from the TikTok app.'),
-    ('youtube',   'youtube_configured',  '/oauth/youtube/start',  'Video-only — posts without a video attached skip this channel.'),
-  ] %}
-    {% set platform = p[0] %}
-    {% set configured = platform_status.get(p[1]) %}
-    {% set start_url = p[2] %}
-    {% set note = p[3] %}
-    {% set meta = platform_meta[platform] %}
-  <div class="col-lg-4 col-md-6">
-    <div class="card-x h-100">
-      <div class="card-x-body">
-        <div class="d-flex align-items-center gap-3 mb-2">
-          <i class="{{ meta.icon }} fa-2x" style="color: {{ meta.color }};"></i>
-          <div class="flex-grow-1">
-            <div class="fw-semibold">{{ meta.label }}</div>
-            <div class="small-meta">
-              {% if configured %}Ready to connect{% else %}Not configured by admin{% endif %}
-            </div>
-          </div>
-        </div>
-        {% if note %}<div class="small text-muted mb-3">{{ note }}</div>{% endif %}
-        <a href="{{ start_url if configured else '#' }}"
-           class="btn {{ 'tj-grad-btn' if configured else 'btn-soft' }} w-100"
-           {% if not configured %}aria-disabled="true" tabindex="-1" style="pointer-events:none; opacity:.5;"{% endif %}>
-          <i class="fas fa-arrow-right-to-bracket me-2"></i>
-          {% if configured %}Sign in with {{ meta.label }}{% else %}Set credentials in /admin/env{% endif %}
-        </a>
+<div class="connect-list">
+{% for p in platforms %}
+  <section class="card-x connect-card{% if p.key == wanted %} is-wanted{% endif %}" id="{{ p.key }}"><div class="card-x-body">
+    <h2 class="h5"><i class="{{ p.icon }}" aria-hidden="true"></i> {{ p.label }}</h2>
+    <p>{{ p.does }}</p>
+    {% for c in p.accounts %}
+    <div class="connect-account" data-state="{{ c.state }}">
+      <div><strong>{{ c.name }}</strong><br>
+        {% if c.state == "reconnect" %}<span class="hl hl-warning">Reconnect needed</span>
+        <div class="mt-1">{{ c.says }} Choose &ldquo;Sign in with {{ p.label }}&rdquo; below to connect it again, so your posts can go out.</div>
+        {% elif c.state == "expiring" %}<span class="hl hl-warning">Ends soon</span>
+        <div class="mt-1">{{ c.says }}</div>
+        {% else %}<span>{{ c.says }}</span>{% endif %}
       </div>
+      <button class="btn btn-soft btn-sm" type="button" data-disconnect="{{ c.id }}">Disconnect</button>
     </div>
-  </div>
-  {% endfor %}
+    {% endfor %}
+    {% if p.failed %}<p class="connect-failed" role="status"><strong>Your last try did not connect.</strong> {{ p.failed }}</p>{% endif %}
+    {% if p.open %}<a class="btn {{ 'btn-soft' if p.accounts and not p.lapsed else 'tj-grad-btn' }}" href="{{ p.start }}">{% if p.lapsed %}Sign in with {{ p.label }}{% elif p.accounts %}Add or refresh an account{% else %}Connect {{ p.label }}{% endif %}</a>
+    {% else %}<p class="connect-soon"><strong>Coming soon.</strong> We are waiting for {{ p.label }} to approve Gootier.</p>{% endif %}
+    <details {% if p.key == wanted %}open{% endif %}><summary>How to connect {{ p.label }}</summary>
+      <ol>{% for step in p.steps %}<li>{{ step }}</li>{% endfor %}</ol>
+      {% if p.video %}<video controls preload="none" playsinline poster="{{ p.video }}.jpg"><source src="{{ p.video }}.mp4" type="video/mp4"><track kind="captions" srclang="en" label="English" src="{{ p.video }}.vtt" default></video>{% endif %}
+    </details>
+  </div></section>
+{% endfor %}
 </div>
-
-{% if connections %}
-<h5 class="mb-3 mt-4">Your connected accounts</h5>
-<style>
-  /* Phones: stack each account so the reconnect sentence gets the full width. */
-  @media (max-width: 720px) {
-    .conn-table thead { display: none; }
-    .conn-table, .conn-table tbody, .conn-table tr, .conn-table td { display: block; width: 100%; }
-    .table-x.conn-table td { border: 0; padding-top: .35rem; padding-bottom: .35rem; text-align: left !important; }
-    .conn-table tr { padding: .75rem 0; border-bottom: 1px solid var(--border, #e4e7ef); }
-    .conn-table tr:last-child { border-bottom: 0; }
-    .conn-table td.conn-extra { display: none; }
-  }
-</style>
-<div class="card-x" style="overflow-x:auto">
-  <table class="table-x conn-table">
-    <thead>
-      <tr>
-        <th>Platform</th>
-        <th>Account</th>
-        <th>ID</th>
-        <th>Connected</th>
-        <th></th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for c in connections %}
-        {% set meta = platform_meta.get(c.platform, {'icon': 'fas fa-link', 'color': '#666', 'label': c.platform}) %}
-      <tr>
-        <td>
-          <span class="hl hl-info">
-            <i class="{{ meta.icon }} me-1" style="color: {{ meta.color }};"></i>{{ meta.label }}
-          </span>
-        </td>
-        <td>{{ c.account_name }}
-          {% if c.status == 'needs_reconnect' %}
-          <div class="mt-1"><span class="hl hl-warning">Reconnect needed</span></div>
-          {# status_reason is a code, never something to print #}
-          <div class="mt-1" style="font-size:1rem; line-height:1.5;">
-            {% if c.status_reason == 'expired' %}Your sign-in for this account has ended. Choose &ldquo;Sign in with {{ meta.label }}&rdquo; above to connect it again, so your posts can go out.
-            {% else %}This account needs signing in again. Choose &ldquo;Sign in with {{ meta.label }}&rdquo; above, so your posts can go out.{% endif %}
-          </div>
-          {% endif %}
-        </td>
-        <td class="conn-extra small-meta font-monospace">{{ c.page_id or '—' }}</td>
-        <td class="conn-extra small-meta">{{ c.created_at.strftime('%Y-%m-%d') }}</td>
-        <td class="text-end">
-          <button class="btn btn-soft btn-sm" data-disconnect="{{ c.id }}">
-            <i class="fas fa-plug-circle-xmark me-1"></i> Disconnect
-          </button>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</div>
-{% else %}
-<div class="empty-state">
-  <div class="empty-icon"><i class="fas fa-link"></i></div>
-  <h5>No connections yet</h5>
-  <p>Pick a platform above and sign in &mdash; we&apos;ll handle the OAuth handshake. Your password never touches our server.</p>
-</div>
-{% endif %}
 {% endblock %}
-
 {% block scripts %}
 <script>
-document.querySelectorAll('[data-disconnect]').forEach(btn => {
-  btn.addEventListener('click', async () => {
-    const ok = await TJ.confirm('Disconnect this account? Future scheduled posts on this page will fail.', {
-      title: 'Disconnect account', okLabel: 'Disconnect', danger: true,
-    });
-    if (!ok) return;
-    const id = btn.dataset.disconnect;
-    const restore = TJ.btnLoading(btn, 'Disconnecting…');
-    const data = await TJ.api.del(`/api/social/connections/${id}`, { successMsg: 'Disconnected' });
-    restore();
-    if (data) location.reload();
-  });
-});
+document.querySelector('.is-wanted')?.scrollIntoView({ block: 'center' });
+document.querySelectorAll('[data-disconnect]').forEach(btn => btn.addEventListener('click', async () => {
+  const ok = await TJ.confirm('Gootier will forget this account. Posts already scheduled for it will not go out.', { title: 'Disconnect account', okLabel: 'Disconnect', danger: true });
+  if (!ok) return;
+  const restore = TJ.btnLoading(btn, 'Disconnecting…');
+  const data = await TJ.api.del(`/api/social/connections/${btn.dataset.disconnect}`, { successMsg: 'Disconnected' });
+  restore();
+  if (data) location.reload();
+}));
 </script>
 {% endblock %}

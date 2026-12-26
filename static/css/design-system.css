@@ -1220,3 +1220,56 @@ body.auth-page { display: flex; flex-direction: column; min-height: 100vh; min-h
 .profile-panel[hidden] { display: none; }
 .profile-narrow { max-width: 40rem; }
 .profile-page p, .profile-page .small, .profile-page .small-meta, .profile-page .form-text { font-size: 1rem; line-height: 1.6; }
+
+/* Posts, Connections and the TikTok approval screen. */
+#post-tabs-mark { height: 1px; margin-bottom: -1px; }
+.post-tabs { position: sticky; top: 0; z-index: 100; display: flex; gap: .25rem; overflow-x: auto; background: var(--g-bg); border-bottom: 1px solid var(--g-border-soft); margin-bottom: 1.25rem; }
+.post-tabs a { padding: .8rem 1rem; white-space: nowrap; color: var(--g-text-2); text-decoration: none; border-bottom: 2px solid transparent; }
+.post-tabs a[aria-current] { color: var(--g-primary); border-color: var(--g-primary); font-weight: 600; }
+.post-list, .connect-list { display: grid; gap: 1rem; font-size: 1rem; line-height: 1.55; }
+.post-when { color: var(--g-text-3); margin-bottom: .5rem; }
+.post-body { display: flex; gap: 1rem; }
+.post-body p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.post-body img, .post-body video { width: 88px; height: 88px; object-fit: cover; border-radius: 8px; flex-shrink: 0; background: #1f2430; }
+.post-channels { list-style: none; padding: 0; margin: .5rem 0 1rem; }
+.post-channels li { display: grid; grid-template-columns: 1.5rem 1fr auto; gap: .75rem; padding: .75rem 0; border-top: 1px solid var(--g-border-soft); }
+.post-channels:last-child { margin-bottom: 0; }
+.post-channels p { margin: .25rem 0 .5rem; }
+.post-state { font-weight: 600; color: var(--g-text-2); margin-left: .25rem; }
+[data-state="published"] .post-state, [data-state="delivered"] .post-state { color: var(--g-success-ink, #0e7c5a); }
+[data-state="failed"] .post-state { color: var(--g-danger-ink, #b1342f); }
+[data-state="needs_approval"] .post-state { color: var(--g-warning-ink, #8a5a08); }
+.post-actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: start; justify-content: end; }
+.connect-list { grid-template-columns: minmax(0, 1fr); align-items: start; }
+/* Two across, and the fifth card takes the whole last row instead of sitting alone beside a gap. */
+@media (min-width: 900px) {
+  .connect-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .connect-list > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+.connect-card.is-wanted { outline: 2px solid var(--g-primary); }
+.connect-account { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .75rem 0; border-top: 1px solid var(--g-border-soft); }
+.connect-failed { border: 1px solid color-mix(in srgb, #d97706 45%, transparent); border-left-width: 4px; border-radius: 8px; background: color-mix(in srgb, #d97706 10%, transparent); color: var(--g-text); padding: .75rem .9rem; }
+.connect-card details { margin-top: 1rem; }
+.connect-card summary { padding: .5rem 0; cursor: pointer; }
+.connect-card video { width: 100%; border-radius: 8px; }
+.tt-approve { display: grid; grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); gap: 1.5rem; font-size: 1rem; }
+.tt-preview video, .tt-preview img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 12px; background: #000; }
+.tt-approve legend { font-size: 1rem; font-weight: 600; }
+.tt-check { display: flex; gap: .6rem; padding: .45rem 0; }
+.tt-check.is-off { opacity: .5; }
+.tt-approve .form-label { font-size: 1rem; }
+/* The fixed token pill sits top right: keep page buttons and stuck tabs clear of it. */
+@media (min-width: 1025px) { body:has(#tok-badge) .page-header-row:has(.actions) { padding-right: 9rem; } }
+@media (max-width: 1024px) {
+  .tt-approve { grid-template-columns: 1fr; }
+  .tt-preview video, .tt-preview img { max-height: 50vh; }
+  .post-tabs.is-stuck { padding-top: calc(3.25rem + env(safe-area-inset-top, 0px)); margin-bottom: calc(1.25rem - 3.25rem - env(safe-area-inset-top, 0px)); }
+}
+@media (max-width: 600px) { .post-tabs { gap: 0; } .post-tabs a { padding: .8rem .3rem; font-size: .95rem; flex: 1 0 auto; text-align: center; } }
+
+/* Compose: form text is read, so it keeps the body size. */
+#compose-form .form-label, #compose-form .form-check-label, #compose-form .form-text, #compose-form summary { font-size: 1rem; }
+#compose-form .form-check-input { margin-top: .3rem; }
+#compose-form legend { font-size: 1.1rem; font-weight: 700; }
+#media-status.is-refused { color: var(--g-danger-ink, #b1342f); font-weight: 600; }
+@media (max-width: 720px) { .post-channels li { grid-template-columns: 1.5rem 1fr; } .post-actions { grid-column: 2; justify-content: start; } }

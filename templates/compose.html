@@ -33,10 +33,10 @@
             <div class="d-flex flex-wrap gap-2">
               {% for c in connections %}
               <label class="form-check m-0">
-                <input class="form-check-input" type="checkbox" name="conn" value="{{ c.id }}" id="conn-{{ c.id }}">
-                <span class="form-check-label small">
+                <input class="form-check-input" type="checkbox" name="conn" value="{{ c.id }}" data-platform="{{ c.platform }}" {% if c.status != "active" %}disabled{% endif %} id="conn-{{ c.id }}">
+                <span class="form-check-label">
                   {% if c.platform == 'facebook' %}<i class="fab fa-facebook me-1" style="color:#1877f2;"></i>{% endif %}
-                  {{ c.account_name }}
+                  {{ c.account_name }} ({{ {"facebook": "Facebook", "instagram": "Instagram", "linkedin": "LinkedIn", "youtube": "YouTube", "tiktok": "TikTok"}[c.platform] }}){% if c.status != "active" %}, <a href="/connections?connect={{ c.platform }}">reconnect</a>{% endif %}
                 </span>
               </label>
               {% endfor %}
@@ -50,6 +50,12 @@
             <div class="form-text"><span id="char-count">0</span> characters</div>
           </div>
 
+          <div class="mb-3">
+            <label class="form-label" for="media-file">Picture or video</label>
+            <input class="form-control" id="media-file" type="file" accept="image/*,video/mp4,video/quicktime">
+            <div class="form-text" id="media-status" role="status">MP4 or MOV up to 300 MB, or a picture up to 20 MB.</div>
+          </div>
+          <details class="mb-3"><summary>Use a link, or make one with AI</summary>
           <div class="row g-3 mb-3">
             <div class="col-md-6">
               <label class="form-label d-flex align-items-center">
@@ -72,6 +78,18 @@
               <input class="form-control" name="video_url" type="url" placeholder="https://…">
             </div>
           </div>
+          </details>
+
+          <fieldset class="mb-3" data-options-for="youtube" hidden>
+            <legend>YouTube</legend>
+            <label class="form-label" for="yt-title">Title</label>
+            <input class="form-control mb-2" id="yt-title" maxlength="100">
+            <label class="form-label" for="yt-privacy">Who can see it</label>
+            <select class="form-select mb-2" id="yt-privacy"><option value="">Choose one</option><option value="public">Everyone</option><option value="unlisted">Anyone with the link</option><option value="private">Only you</option></select>
+            <label class="form-label" for="yt-kids">Is it made for kids?</label>
+            <select class="form-select" id="yt-kids"><option value="">Choose one</option><option value="no">No</option><option value="yes">Yes</option></select>
+          </fieldset>
+
           <div class="mb-3">
             <label class="form-label">Link URL (optional)</label>
             <input class="form-control" name="link_url" type="url" placeholder="https://…">
@@ -96,7 +114,7 @@
         <h6><i class="fas fa-eye me-2 text-muted"></i>Preview</h6>
       </div>
       <div class="card-x-body">
-        <div id="preview-card" style="border:1px solid var(--g-border-soft); border-radius:12px; padding:1rem; background:#fff;">
+        <div id="preview-card" style="border:1px solid var(--g-border-soft); border-radius:12px; padding:1rem; background:var(--g-surface);">
           <div class="d-flex align-items-center mb-2">
             <div class="stat-icon stat-icon-indigo me-2" style="width:36px;height:36px;font-size:.85rem;">
               {{ user.username[:1]|upper }}
@@ -174,7 +192,7 @@
               <a href="/assets" target="_blank" class="ms-auto small">Manage library &nearr;</a>
             </label>
             <div id="vid-asset-picker" class="d-flex gap-2 flex-wrap"
-                 style="min-height:64px; padding:.5rem; background:#fafbfd; border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
+                 style="min-height:64px; padding:.5rem; background:var(--g-surface-sunk, #fafbfd); border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
               <span class="text-muted small m-2">Loading your library…</span>
             </div>
           </div>
@@ -268,7 +286,7 @@
               <a href="/assets" target="_blank" class="ms-auto small">Manage library &nearr;</a>
             </label>
             <div id="img-asset-picker" class="d-flex gap-2 flex-wrap"
-                 style="min-height:64px; padding:.5rem; background:#fafbfd; border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
+                 style="min-height:64px; padding:.5rem; background:var(--g-surface-sunk, #fafbfd); border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
               <span class="text-muted small m-2">Loading your library…</span>
             </div>
           </div>
@@ -342,6 +360,40 @@ form?.link_url.addEventListener('input', e => {
   else previewLink.classList.add('d-none');
 });
 
+// "Post now" sends in the background: say which channels did not get it, and why.
+async function tellResult(id) {
+  const busy = ['queued', 'publishing', 'processing'];
+  for (let i = 0; i < 30; i++) {
+    await new Promise(done => setTimeout(done, 3000));
+    const r = await fetch(`/api/social/posts/${id}`);
+    if (!r.ok) return;
+    const post = await r.json();
+    if (post.channels.some(c => busy.includes(c.status))) continue;
+    const missed = post.channels.filter(c => c.status === 'failed' || c.status === 'needs_approval');
+    if (!missed.length) return TJ.notify.success('Post sent');
+    return TJ.notify.warning(missed.map(c => `${c.account}: ${c.message || c.label}`).join(' '));
+  }
+}
+const chosen = p => !!form.querySelector(`input[name="conn"][data-platform="${p}"]:checked`);
+form?.addEventListener('change', () => {
+  form.querySelectorAll('[data-options-for]').forEach(f => { f.hidden = !chosen(f.dataset.optionsFor); });
+});
+document.getElementById('media-file')?.addEventListener('change', async (e) => {
+  const file = e.target.files[0], says = document.getElementById('media-status'), go = form.querySelector('button[type=submit]');
+  if (!file) return;
+  says.classList.remove('is-refused'); says.textContent = 'Uploading and checking…'; go.disabled = true;
+  const body = new FormData(); body.append('file', file);
+  try {
+    const r = await fetch('/api/media/files', { method: 'POST', body });
+    const got = await r.json().catch(() => ({}));
+    if (!r.ok) { says.classList.add('is-refused'); says.textContent = got.detail || 'That upload did not work. Please try again.'; e.target.value = ''; return; }
+    form.image_url.value = got.kind === 'image' ? got.url : '';
+    form.video_url.value = got.kind === 'video' ? got.url : '';
+    form.image_url.dispatchEvent(new Event('input'));
+    says.textContent = got.kind === 'image' ? 'Picture ready.' : 'Video ready.';
+  } catch { says.classList.add('is-refused'); says.textContent = 'The connection dropped. Please try again.'; } finally { go.disabled = false; }
+});
+
 form?.addEventListener('submit', async (e) => {
   e.preventDefault();
   const conn_ids = [...form.querySelectorAll('input[name="conn"]:checked')].map(i => parseInt(i.value, 10));
@@ -354,14 +406,24 @@ form?.addEventListener('submit', async (e) => {
     video_url: form.video_url ? (form.video_url.value || null) : null,
     link_url: form.link_url.value || null,
     scheduled_at: sched ? new Date(sched).toISOString() : null,
+    options: chosen('youtube') ? { youtube: {
+      title: document.getElementById('yt-title').value,
+      privacy: document.getElementById('yt-privacy').value,
+      made_for_kids: { yes: true, no: false }[document.getElementById('yt-kids').value] ?? null,
+    } } : {},
   };
   const btn = form.querySelector('button[type=submit]');
   const restore = TJ.btnLoading(btn, 'Submitting…');
   const data = await TJ.api.post('/api/social/posts', payload, {
-    progress: true, progressLabel: 'Publishing…', successMsg: 'Post submitted',
+    progress: true, progressLabel: 'Saving…',
   });
   restore();
-  if (data) form.reset();
+  if (!data) return;
+  form.reset();
+  form.dispatchEvent(new Event('change'));
+  if (payload.scheduled_at) { TJ.notify.success('Post scheduled'); return; }
+  TJ.notify.info('Sending. The Posts page shows the result for each channel.');
+  tellResult(data.id);
 });
 
 /* =================================================================
@@ -426,7 +488,7 @@ function imgRenderAssetPicker() {
   }
   imgAssetPicker.innerHTML = imgAssetsState.map(a => `
     <label class="d-flex align-items-center gap-2 px-2 py-1"
-           style="border:1px solid var(--g-border-soft); border-radius:8px; background:white; cursor:pointer;">
+           style="border:1px solid var(--g-border-soft); border-radius:8px; background:var(--g-surface); cursor:pointer;">
       <input type="checkbox" class="form-check-input m-0 img-ref-check" value="${a.id}">
       <img src="${a.file_url}" alt="${a.name}" style="width:36px;height:36px;object-fit:cover;border-radius:4px;">
       <span class="small">${a.name}</span>
@@ -620,7 +682,7 @@ function vidRenderAssetPicker() {
   // Radio buttons — only one reference image for video
   vidAssetPicker.innerHTML = vidAssetsState.map((a, i) => `
     <label class="d-flex align-items-center gap-2 px-2 py-1"
-           style="border:1px solid var(--g-border-soft); border-radius:8px; background:white; cursor:pointer;">
+           style="border:1px solid var(--g-border-soft); border-radius:8px; background:var(--g-surface); cursor:pointer;">
       <input type="radio" name="vid-ref" class="form-check-input m-0 vid-ref-radio" value="${a.id}" ${i === 0 ? 'checked' : ''}>
       <img src="${a.file_url}" alt="${a.name}" style="width:48px;height:48px;object-fit:cover;border-radius:4px;">
       <div>

@@ -10,9 +10,9 @@ import logging
 import re
 import secrets
 from datetime import datetime
-from typing import List
+from typing import List, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
@@ -21,14 +21,14 @@ from sqlalchemy.orm import Session
 
 from auth import hash_password
 from database import get_db
-from models import EmailBlast, HandoffToken, SocialConnection, SocialPost, User, log_action
+from models import EmailBlast, HandoffToken, MediaFile, SocialConnection, SocialPost, User, log_action
 from routes.oauth_routes import _unique_username_from_email
 from services.account_reclaim import reclaim
 from services.ai_generator import generate_campaign
 from services.env_config import get_env
 from services.email_utils import send_blast_email
 from services.handoff import generate_token, hash_token, default_expiry
-from services.social_publish import publish_to_connections
+from services import media_library, posts
 from services.times import MissingZone, to_utc_naive
 from services import token_wallet
 
@@ -262,8 +262,10 @@ def mcp_social_connections(req: SocialConnectionsRequest, response: Response,
         SocialConnection.user_id == user.id,
         SocialConnection.is_active == True,  # noqa: E712
     ).all()
+    base = get_env("APP_URL", "").rstrip("/")
     return {"connections": [
-        {"id": c.id, "platform": c.platform, "display_name": c.account_name}
+        {"id": c.id, "platform": c.platform, "display_name": c.account_name, "status": c.status,
+         "reconnect_url": f"{base}/connections?connect={c.platform}" if c.status == "needs_reconnect" else None}
         for c in conns
     ]}
 
@@ -275,63 +277,89 @@ class SchedulePostRequest(_McpIdentityRequest):
     video_url: str | None = None
     link_url: str | None = None
     scheduled_at: datetime | None = None
+    options: dict[str, dict] = Field(default_factory=dict)
 
 
 @router.post("/internal/mcp/schedule-post", dependencies=[Depends(require_mcp_internal_key)])
-async def mcp_schedule_post(req: SchedulePostRequest, response: Response,
+async def mcp_schedule_post(req: SchedulePostRequest, response: Response, background: BackgroundTasks,
                             db: Session = Depends(get_db)) -> dict:
     response.headers["Cache-Control"] = "no-store"
     user = _resolve_mcp_identity(db, req)
-
-    if not req.connection_ids:
-        # Without this, an empty list passes ownership vacuously (0 == 0)
-        # and, when unscheduled, publish_to_connections([]) returns {} --
-        # successes (0) == len(owned) (0) reads as "published" with zero
-        # connections actually posted to. A false success is worse than a
-        # refusal here.
-        raise HTTPException(status_code=400,
-                            detail={"error": "invalid_connections",
-                                    "message": "connection_ids must not be empty"})
-
-    owned = db.query(SocialConnection).filter(
-        SocialConnection.id.in_(req.connection_ids),
-        SocialConnection.user_id == user.id,
-        SocialConnection.is_active == True,  # noqa: E712
-    ).all()
-    if len(owned) != len(req.connection_ids):
-        raise HTTPException(status_code=400,
-                            detail={"error": "invalid_connections",
-                                    "message": "One or more connections invalid"})
-
-    post = SocialPost(
-        user_id=user.id,
-        content=req.content,
-        image_url=req.image_url,
-        video_url=req.video_url,
-        link_url=req.link_url,
-        connection_ids=",".join(str(c.id) for c in owned),
-        scheduled_at=_utc(req.scheduled_at),
-        status="pending",
-    )
-    db.add(post)
-    db.commit()
-    db.refresh(post)
-
-    if not req.scheduled_at:
-        results = await publish_to_connections(
-            owned, post.content, link_url=post.link_url,
-            image_url=post.image_url, video_url=post.video_url,
-        )
-        successes = sum(1 for r in results.values() if r.get("success"))
-        post.status = ("published" if successes == len(owned)
-                       else "partial" if successes else "failed")
-        post.published_at = datetime.utcnow()
-        import json as _json
-        post.publish_results = _json.dumps({str(k): v for k, v in results.items()})
-        db.commit()
-
+    # TikTok wants the person, not an assistant, to choose who sees a post. Drop anything sent for it.
+    options = {k: v for k, v in req.options.items() if k != "tiktok"}
+    try:
+        post = await posts.create_post(
+            db, user, text=req.content, connection_ids=req.connection_ids, image_url=req.image_url,
+            video_url=req.video_url, link_url=req.link_url, scheduled_at=_utc(req.scheduled_at), options=options)
+    except posts.PostProblem as exc:
+        raise HTTPException(status_code=400, detail={"error": exc.code, "message": str(exc)})
     log_action(db, user, "CREATE", "SocialPost", str(post.id), detail="via MCP")
-    return {"id": post.id, "status": post.status}
+    if post.scheduled_at is None:
+        background.add_task(posts.send_now, post.id)
+    return {**posts.describe(db, post), "status": post.status if post.scheduled_at else "publishing"}
+
+
+class ConnectLinkRequest(_McpIdentityRequest):
+    platform: Literal["facebook", "instagram", "linkedin", "youtube", "tiktok"]
+
+
+@router.post("/internal/mcp/connect-link", dependencies=[Depends(require_mcp_internal_key)])
+def mcp_connect_link(req: ConnectLinkRequest, response: Response, db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    _resolve_mcp_identity(db, req)
+    return {"url": f"{get_env('APP_URL', '').rstrip('/')}/connections?connect={req.platform}"}
+
+
+@router.post("/internal/mcp/upload-link", dependencies=[Depends(require_mcp_internal_key)])
+def mcp_upload_link(req: EnsureAccountRequest, response: Response, db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    _, url = media_library.new_upload_link(db, _resolve_mcp_identity(db, req))
+    return {"url": url, "minutes": media_library.UPLOAD_LINK_MINUTES}
+
+
+@router.post("/internal/mcp/media", dependencies=[Depends(require_mcp_internal_key)])
+def mcp_media(req: EnsureAccountRequest, response: Response, db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    user = _resolve_mcp_identity(db, req)
+    rows = db.query(MediaFile).filter(MediaFile.user_id == user.id, MediaFile.deleted_at.is_(None)).order_by(
+        MediaFile.id.desc()).limit(20).all()
+    return {"files": [{"kind": m.kind, "name": m.name or "", "url": media_library.public_url(m, db),
+                       "seconds": m.duration_seconds} for m in rows]}
+
+
+class PostRequest(_McpIdentityRequest):
+    post_id: int
+
+
+def _mcp_post(db: Session, req: PostRequest) -> SocialPost:
+    user = _resolve_mcp_identity(db, req)
+    post = db.query(SocialPost).filter(SocialPost.id == req.post_id, SocialPost.user_id == user.id).first()
+    if not post:
+        raise HTTPException(status_code=404, detail={"error": "post_not_found", "message": "There is no post with that number in this Gootier account."})
+    return post
+
+
+@router.post("/internal/mcp/post", dependencies=[Depends(require_mcp_internal_key)])
+def mcp_post(req: PostRequest, response: Response, db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return posts.describe(db, _mcp_post(db, req))
+
+
+@router.post("/internal/mcp/posts", dependencies=[Depends(require_mcp_internal_key)])
+def mcp_posts(req: EnsureAccountRequest, response: Response, db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    user = _resolve_mcp_identity(db, req)
+    rows = db.query(SocialPost).filter(SocialPost.user_id == user.id).order_by(SocialPost.id.desc()).limit(20).all()
+    return {"posts": [posts.describe(db, p) for p in rows]}
+
+
+@router.post("/internal/mcp/cancel-post", dependencies=[Depends(require_mcp_internal_key)])
+def mcp_cancel_post(req: PostRequest, response: Response, db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    post = _mcp_post(db, req)
+    if not posts.cancel(db, post):
+        raise HTTPException(status_code=409, detail={"error": "already_sent", "message": "That post has already been sent, so it can no longer be cancelled."})
+    return posts.describe(db, post)
 
 
 class ScheduleEmailBlastRequest(_McpIdentityRequest):
@@ -371,7 +399,9 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
         recipient_list="\n".join(req.recipients),
         recipient_count=len(req.recipients),
         scheduled_at=_utc(req.scheduled_at),
-        status="pending",
+        # Sent inside this request: never "pending", so it cannot be moved, cancelled or sent twice.
+        status="pending" if req.scheduled_at else "sending",
+        claimed_at=None if req.scheduled_at else datetime.utcnow(),
     )
     db.add(blast)
     db.commit()

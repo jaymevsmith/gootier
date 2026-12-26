@@ -29,6 +29,7 @@ CLIENT = "routes.oauth_routes.httpx.AsyncClient"
 def _env(monkeypatch):
     monkeypatch.setenv("APP_URL", APP)
     monkeypatch.setenv("META_APP_ID", "app")
+    monkeypatch.setenv("OPEN_PLATFORMS", "facebook,instagram,linkedin,youtube,tiktok")
     monkeypatch.setenv("META_APP_SECRET", "shh")
 
 

@@ -12,7 +12,11 @@ from starlette.requests import Request
 
 from models import (MediaFile, MediaUploadLink, PendingFileDeletion, SocialConnection, SocialPost, User)
 from routes import media_file_routes
-from services import analytics, file_cleanup, media_library, meta_graph, scheduler, social_publish
+from services import analytics, file_cleanup, media_library, meta_graph, posts, scheduler
+from services.publishing import engine, meta
+from services.publishing.types import Result
+from tests import publishing_helpers as publishing
+from tests.test_publishing_engine import Fake
 from services.account_deletion import delete_account
 from services.storage import get_storage
 from tests.test_connection_health import make, signed
@@ -200,31 +204,36 @@ def test_meta_callbacks_work_through_the_old_host(test_engine, db):
 
 # ---- publishing
 
-def test_a_connection_that_ended_is_not_published_to(monkeypatch):
-    monkeypatch.setattr(social_publish, "publish_linkedin", lambda *a, **kw: pytest.fail("must not post"))
-    conn = SocialConnection(id=7, platform="linkedin", status="needs_reconnect")
-    got = asyncio.run(social_publish.publish_to_connections([conn], "hi"))
-    assert got[7]["success"] is False and "Reconnect" in got[7]["error"]
+def test_a_connection_that_ended_is_not_published_to(db, monkeypatch):
+    fake = Fake(Result("published"))
+    monkeypatch.setitem(engine.PLATFORMS, "linkedin", fake)
+    ann = person(db)
+    conn = make(db, ann, "linkedin", status="needs_reconnect")
+    row = publishing.post(db, ann, [conn])
+    asyncio.run(engine.process_due(db))
+    target = publishing.targets(db, row)[0]
+    assert (target.status, target.error_code, fake.calls) == ("failed", "reconnect", 0)
 
 
 def test_a_scheduled_post_reports_a_channel_that_was_disconnected(db, monkeypatch):
+    monkeypatch.setitem(engine.PLATFORMS, "facebook", Fake(Result("published")))
     ann = person(db)
     live, gone = make(db, ann, "facebook"), make(db, ann, "facebook")
     gone.is_active = False
-    post = SocialPost(user_id=ann.id, content="x", connection_ids=f"{live.id},{gone.id}", status="pending")
-    db.add(post)
+    row = SocialPost(user_id=ann.id, content="x", connection_ids=f"{live.id},{gone.id}", status="pending",
+                     scheduled_at=datetime(2020, 1, 1))
+    db.add(row)
     db.commit()
-
-    async def sent(conn, *a, **kw):
-        return {"success": True, "platform": "facebook"}
-    monkeypatch.setattr(social_publish, "publish_facebook_page", sent)
-    asyncio.run(scheduler._publish_post(db, post))
-    assert post.status == "partial"
-    assert json.loads(post.publish_results)[str(gone.id)]["success"] is False
+    assert posts.adopt_old_posts(db) == 1
+    asyncio.run(engine.process_due(db))
+    db.refresh(row)
+    assert row.status == "partial"
+    assert json.loads(row.publish_results)[str(gone.id)]["success"] is False
+    assert "disconnected before the post was due" in publishing.targets(db, row)[1].message
 
 
 def test_every_graph_call_uses_one_version():
-    assert social_publish.GRAPH_API == analytics.GRAPH_API == meta_graph.GRAPH
+    assert meta.GRAPH == analytics.GRAPH_API == meta_graph.GRAPH
 
 
 def test_a_failed_statistics_call_does_not_log_the_token(monkeypatch, caplog):

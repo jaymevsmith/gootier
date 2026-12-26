@@ -19,16 +19,20 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from auth import SECRET_KEY, get_current_user_optional
 from database import get_db
 from models import User, log_action
-from services import connections, meta_graph
+from services import connect_notices, connections, meta_graph
 from services.account_reclaim import reclaim
+from services.platform_cards import may_connect
 from services.env_config import get_env
 from services.flash import set_flash
-from services.friendly_connect import ConnectProblem, describe, friendly, reason_for_error
+from services.friendly_connect import (
+    ConnectProblem, describe, friendly, reason_for_error, refused_reason,
+)
+from services.provider_faults import SETUP_MESSAGE
 from services.next_page import signed_in_redirect
 
 router = APIRouter(prefix="/oauth")
@@ -62,11 +66,18 @@ def _state_ok(state: str, purpose: str, expected_user_id: int) -> bool:
             and 0 <= time.time() - int(parts[2]) <= STATE_SECONDS)
 
 
+def _state_user(state: str, purpose: str) -> Optional[int]:
+    """Who a state was made for, if it is one of ours and still fresh."""
+    owner = (state or "").split(":")[1:2]
+    return int(owner[0]) if owner and owner[0].isdigit() and _state_ok(state, purpose, int(owner[0])) else None
+
+
 def _expiry(token: dict, key: str = "expires_in") -> Optional[datetime]:
     return datetime.utcnow() + timedelta(seconds=int(token[key])) if token.get(key) else None
 
 
 def _connected(db: Session, user: User, platform: str, names: list[str]) -> RedirectResponse:
+    connect_notices.clear(db, user.id, platform)
     log_action(db, user, "CREATE", "SocialConnection", detail=f"{platform}: {len(names)} connected")
     response = RedirectResponse(url="/connections", status_code=303)
     response.headers["Cache-Control"] = "no-store"
@@ -74,17 +85,20 @@ def _connected(db: Session, user: User, platform: str, names: list[str]) -> Redi
     return response
 
 
-def _connect_user(user: Optional[User]) -> User:
+def _connect_user(user: Optional[User], platform: str = "") -> User:
     if user is None:
         raise ConnectProblem("signed_out")
+    if platform and not may_connect(object_session(user), user, platform):
+        raise ConnectProblem("not_configured")
     return user
 
 
 def _check_callback(platform: str, user: Optional[User], code: str, state: str, error: str) -> None:
     """Every connect callback starts here."""
-    user = _connect_user(user)
+    if user is None:
+        raise ConnectProblem("signed_out", user_id=_state_user(state, platform))
     if error:
-        raise ConnectProblem(reason_for_error(error))
+        raise ConnectProblem(reason_for_error(error, platform))
     if not code or not _state_ok(state, platform, user.id):
         raise ConnectProblem("expired")
 
@@ -101,7 +115,7 @@ def _meta_redirect() -> str:
 @router.get("/facebook/start")
 @friendly("facebook")
 async def facebook_start(user: User = Depends(get_current_user_optional), db: Session = Depends(get_db)):
-    user = _connect_user(user)
+    user = _connect_user(user, "facebook")
     if not _meta_app_id():
         raise ConnectProblem("not_configured")
     params = {"client_id": _meta_app_id(), "redirect_uri": _meta_redirect(), "response_type": "code",
@@ -170,7 +184,7 @@ LI_SCOPES    = "openid profile email w_member_social"
 @router.get("/linkedin/start")
 @friendly("linkedin")
 async def linkedin_start(user: User = Depends(get_current_user_optional)):
-    user = _connect_user(user)
+    user = _connect_user(user, "linkedin")
     if not _li_client_id():
         raise ConnectProblem("not_configured")
     params = {
@@ -231,7 +245,7 @@ YT_SCOPES    = "https://www.googleapis.com/auth/youtube.upload https://www.googl
 @router.get("/youtube/start")
 @friendly("youtube")
 async def youtube_start(user: User = Depends(get_current_user_optional)):
-    user = _connect_user(user)
+    user = _connect_user(user, "youtube")
     if not _yt_client_id():
         raise ConnectProblem("not_configured")
     params = {
@@ -287,25 +301,6 @@ async def youtube_callback(
     return _connected(db, user, "youtube", names)
 
 
-# Needed by services/social_publish.py for the refresh-token dance
-def refresh_youtube_access_token(refresh_token: str) -> dict:
-    """Synchronous helper — used by the scheduler's publish path. Returns the
-    full token-endpoint response (caller persists the new access_token +
-    expires_at)."""
-    import httpx as _httpx
-    resp = _httpx.post(
-        YT_TOKEN, timeout=20.0,
-        data={
-            "refresh_token": refresh_token,
-            "client_id": _yt_client_id(),
-            "client_secret": _yt_client_secret(),
-            "grant_type": "refresh_token",
-        },
-    )
-    resp.raise_for_status()
-    return resp.json()
-
-
 # --------------------------------------------------------------------------- #
 # TikTok — OAuth 2.0
 # --------------------------------------------------------------------------- #
@@ -323,7 +318,7 @@ TT_USERINFO  = "https://open.tiktokapis.com/v2/user/info/"
 @router.get("/tiktok/start")
 @friendly("tiktok")
 async def tiktok_start(user: User = Depends(get_current_user_optional)):
-    user = _connect_user(user)
+    user = _connect_user(user, "tiktok")
     if not _tt_client_key():
         raise ConnectProblem("not_configured")
     params = {
@@ -353,6 +348,8 @@ async def tiktok_callback(
             "client_key": _tt_client_key(), "client_secret": _tt_client_secret()})
         token_resp.raise_for_status()
         token = token_resp.json()                       # errors can arrive with HTTP 200: no open_id then
+        if isinstance(token, dict) and not token.get("open_id") and (reason := refused_reason("tiktok", token_resp)):
+            raise ConnectProblem(reason)
         scopes = set(token.get("scope", "").split(","))
         if token["open_id"] and not scopes & {"video.upload", "video.publish"}:
             raise ConnectProblem("missing_permission")
@@ -417,7 +414,8 @@ def _sign_in_page(handler):
             return await handler(*args, **kwargs)
         except Exception as exc:
             logger.error("google sign-in failed: %s", describe(exc))
-            return _google_auth_fail(kwargs["request"], _GOOGLE_AGAIN)
+            ours = isinstance(exc, httpx.HTTPStatusError) and refused_reason("google", exc.response) == "setup"
+            return _google_auth_fail(kwargs["request"], SETUP_MESSAGE if ours else _GOOGLE_AGAIN)
     return inner
 
 

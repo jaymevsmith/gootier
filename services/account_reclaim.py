@@ -10,8 +10,11 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from auth import hash_password
-from models import EmailBlast, HandoffToken, MediaUploadLink, SocialConnection, SocialPost, User, log_action
+from models import (
+    ConnectFailure, EmailBlast, HandoffToken, MediaUploadLink, PostTarget, SocialConnection, SocialPost, User, log_action,
+)
 from services.connections import erase
+from services.publishing.engine import OPEN, rollup
 
 
 def reclaim(db: Session, user: User, *, proof: str = "The caller", **link) -> bool:
@@ -43,11 +46,19 @@ def reclaim(db: Session, user: User, *, proof: str = "The caller", **link) -> bo
     user.calendar_token = None                       # a fresh one is made when the calendar is next opened
     for conn in db.query(SocialConnection).filter(SocialConnection.user_id == user.id):
         erase(conn)
+    db.query(ConnectFailure).filter(ConnectFailure.user_id == user.id).delete()
+    # Each channel of a post waits on its own: reconnecting one must not send old words.
+    mine = db.query(SocialPost.id).filter(SocialPost.user_id == user.id)
+    waiting = db.query(PostTarget).filter(PostTarget.post_id.in_(mine.scalar_subquery()), PostTarget.status.in_(OPEN))
+    touched = {t.post_id for t in waiting}
+    waiting.update({"status": "cancelled"}, synchronize_session=False)
     for model in (SocialPost, EmailBlast):
         db.query(model).filter(model.user_id == user.id, model.status == "pending").update({"status": "cancelled"})
     for model in (MediaUploadLink, HandoffToken):
         db.query(model).filter(model.user_id == user.id, model.used_at.is_(None)).update({"used_at": now})
     db.commit()
+    for post_id in touched:
+        rollup(db, db.get(SocialPost, post_id))
     log_action(db, user, "ACCOUNT_RECLAIMED", "User", str(user.id),
                detail=f"{proof} proved an unverified email: password, sessions, links, connections and pending sends ended")
     return True

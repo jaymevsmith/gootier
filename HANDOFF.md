@@ -1472,3 +1472,99 @@ not stop it); the other Phase 0 settings; the exact legal company name.
 
 **Trap:** any push to `main` deploys production, documents included. This entry travels on `docs/social-connect-repair-live` and
 is meant to land with PR 25.
+
+## Live settings corrected: App URL and YouTube return address (2026-12-24)
+
+Two rows in the production `env_configs` table (what `/admin/env` edits) were changed, each approved by the owner. No deploy; `get_env` reads them on demand. Both are in `action_logs` as `ENV_UPDATE` with "by AI assistant, owner approved".
+
+- `APP_URL`: saved value cleared (was `https://gootier.jhomeautomation.com`). The Railway value `https://gootier.biztek.io` now applies. Needed before PR 26: media links are built from it, the old host redirects, and TikTok refuses redirected media links.
+- `YOUTUBE_OAUTH_REDIRECT`: was the Google sign-in callback, now `https://gootier.jhomeautomation.com/oauth/youtube/callback`. Google's authorize page accepts it for our client (a made-up address gets `redirect_uri_mismatch`). `GOOGLE_AUTH_REDIRECT` is separate and unchanged.
+- Undo: put the old value back in `/admin/env`.
+
+**Still open**
+- No real YouTube connection has been made yet.
+- `https://gootier.biztek.io/oauth/youtube/callback` is NOT registered with Google yet (`redirect_uri_mismatch`). Register it before moving the callbacks to the new host.
+- Storage for PR 26 will be in the Biztek.io AWS account (022392387385), not 442847318070. Planned bucket: `gootier-media-022392387385-us-east-1-an`, versioning off, unfinished multipart uploads cleared after 1 day. Not approved or created yet.
+
+**Trap:** clear a saved setting by emptying its value, never by deleting the row: startup re-seeds a missing row from the environment.
+
+## Public pages live (2026-12-25)
+
+PR 25 merged as `38656da` after the owner's yes; Railway deployment `b7b7f549-20f8-4701-8241-cc3954fb4adb`. The merged code is identical to the tested commit `2def9ff` (378 tests, run locally). No database changes. Roll back by reverting the merge; a push to `main` deploys.
+
+**Checked live:** `/`, `/privacy`, `/terms`, `/data-deletion`, `/login`, `/signup`, `/forgot-password` answer 200; `/dashboard`, `/profile`, `/connections` send signed-out visitors to `/login`; deleting an account without a session is refused (403); old-host callbacks still forward; homepage viewed at desktop and phone width; no errors in the logs.
+**Not checked live:** deleting a real account, and the pages in dark theme.
+
+**Google app** (project `gootier-oauth`, number 358068567167, reachable from the jhomeautomation Google account)
+- Publishing status is Testing: only listed testers can connect YouTube. Testers: `jhomeautomation@gmail.com`, `biztekdotio@gmail.com` (added 2026-12-25). Connections end after 7 days in Testing.
+- The app name is already "gootier". Google's screen shows "jhomeautomation.com" because the branding is unverified and the return addresses are on that domain.
+- Before review: move the callbacks to `gootier.biztek.io` and add `biztek.io` as an authorized domain; fill in the homepage, privacy and terms links (all blank); list the YouTube scopes (none listed); add a logo; replace the Gmail support address. Uploads also need YouTube's own API audit, or videos stay private.
+
+**Next:** PR 26 (`9d9d7e7`, 535 tests) still targets `feat/public-pages`: change its base to `main` before merging. It waits for the storage bucket and the owner's yes.
+
+**Trap:** the manifest is at `/static/manifest.webmanifest`; `/manifest.webmanifest` is a 404 and always was. The desktop app's built-in browser fails to register `/sw.js`; check the service worker in real Chrome.
+
+## Motion direction in the campaign writer, the video planner and video prompts (2026-12-25)
+
+The user approved the design (Biztek.io repo, `docs/superpowers/specs/2026-12-25-motion-skill-in-every-ai-design.md`, step 2) and the release. Branch `feat/motion-guidance`.
+
+- `services/motion_guidance.py` holds the shared texts (copies of `motion-line.txt` and `motion-planner.md` in the MCP Server's `app-demos` skill, held by sha256 tests;
+  change the master first).
+- Video planner: the story guide (decide the ending first, 3 to 5 beats, hold the result). Campaign writer: a short version for one 5 second clip, plus "emails show the
+  finished result as a still picture". Sent video prompts: the customer's words first, then one line; left out past 2,500 characters or when already there.
+- 2,500 is the published prompt limit of the two Kling models; the two Veo models allow 20,000 (checked 2026-12-25).
+- No schema, token limit or setting change. No off switch; rollback is a revert.
+- Checked on the Mac after merging `main`: 389 passed. **Not checked:** a real campaign or clip (they cost money).
+
+## Google app settings filled in (2026-12-26)
+
+Settings only, no code change and no deploy. Done in Google Cloud project `gootier-oauth`
+(open it with the jhomeautomation Google account), with the user's approval.
+
+- **Branding page:** home page `https://gootier.biztek.io`, privacy `https://gootier.biztek.io/privacy`,
+  terms `https://gootier.biztek.io/terms`. `biztek.io` added to the authorized domains next to
+  `jhomeautomation.com`.
+- **Client `gootier-oauth`, return addresses:** added `https://gootier.biztek.io/oauth/youtube/callback`
+  and `https://gootier.biztek.io/oauth/google/callback`. The two `gootier.jhomeautomation.com` addresses
+  and `http://localhost:8002/oauth/google/callback` are still there.
+- **Checked:** Google's sign-in address accepts all four live addresses and refuses a made-up one.
+  This supersedes the note above that the `gootier.biztek.io` YouTube address is not registered.
+
+The app still **uses** the old addresses: `YOUTUBE_OAUTH_REDIRECT` and `GOOGLE_AUTH_REDIRECT` were not
+changed. Switch those two only as part of the callback move, then test a real connection before removing
+the old addresses from Google.
+
+**Still open on the Google app:** it is in Testing mode (listed testers only, connections end after 7
+days); no logo; support email is `jhomeautomation@gmail.com`; YouTube scopes are not listed under Data
+Access; ownership of `biztek.io` in Google Search Console was not checked and is needed for
+verification; nothing has been submitted for review.
+
+## LinkedIn test post published (2026-12-26)
+
+- The user reconnected LinkedIn on 2026-12-26 00:17 UTC (connection id 4, user 9). With the user's yes,
+  one text post went out through the Backoffice MCP Server tool `gootier_schedule_post`:
+  Gootier post id 2, status `published`, LinkedIn id `urn:li:share:7542516122831613952`. This proves
+  customer connection -> MCP tool -> live LinkedIn text post. It was sent straight away: **a post
+  scheduled for later, links, images and video are not proven live yet.**
+- This clears the LinkedIn gate for the Phase 4 publishing build.
+- **YouTube is not connected.** The user reported it connected, but no `youtube` row exists in
+  `social_connections` for any user and `action_logs` has no entry for one. Cause unknown; waiting on a retry.
+- Trap: the `/oauth/*/callback` hits at 2026-12-26 08:43 UTC reached all four Google return addresses
+  within a second, signed out, around when the addresses were saved in Google. They look automated, not a
+  customer attempt.
+
+### YouTube: cause found (2026-12-26, supersedes "cause unknown" above)
+
+The user's attempt at 09:05 UTC passed Google's sign-in, then the channel lookup answered
+`403 PERMISSION_DENIED`. **YouTube Data API v3 is not enabled** in Google Cloud project `gootier-oauth`
+(its library page still offers "Enable"). Enabling it accepts Google's terms for that API, so it waits
+for the user's yes; then retry the connection. Gootier reports this case as "YouTube did not answer
+properly... try again in a few minutes", which is misleading for a setup fault, and the message is gone
+after one page load.
+
+**Update, 2026-12-26:** YouTube Data API v3 is now enabled in `gootier-oauth`, with the user's yes. The
+console shows "API Enabled". The connection itself is not proven yet: the user still has to retry it.
+
+**YouTube connected, 2026-12-26 09:10 UTC:** connection id 5, channel "Biztek Dot IO", user 9, with a
+refresh token saved. The app is in Google's Testing mode, so this connection ends after 7 days. No
+video upload has been tried.
