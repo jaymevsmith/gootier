@@ -10,15 +10,15 @@
  * Bump CACHE_VERSION on every deploy so old assets get purged.
  */
 
-const CACHE_VERSION = "gootier-v6";
+const CACHE_VERSION = "gootier-v7";
 const STATIC_CACHE  = `${CACHE_VERSION}-static`;
 const PAGES_CACHE   = `${CACHE_VERSION}-pages`;
 
 // Files prefetched on install so the app shell loads instantly + offline works.
 const PRECACHE_URLS = [
   "/offline",
-  "/static/css/colors_and_type.css",
-  "/static/css/design-system.css",
+  "/static/css/colors_and_type.css?v=7",
+  "/static/css/design-system.css?v=7",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
   "/static/manifest.webmanifest",

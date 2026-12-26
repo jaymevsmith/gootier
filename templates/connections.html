@@ -17,6 +17,8 @@
       <div><strong>{{ c.name }}</strong><br>
         {% if c.state == "reconnect" %}<span class="hl hl-warning">Reconnect needed</span>
         <div class="mt-1">{{ c.says }} Choose &ldquo;Sign in with {{ p.label }}&rdquo; below to connect it again, so your posts can go out.</div>
+        {% elif c.state == "expiring" %}<span class="hl hl-warning">Ends soon</span>
+        <div class="mt-1">{{ c.says }}</div>
         {% else %}<span>{{ c.says }}</span>{% endif %}
       </div>
       <button class="btn btn-soft btn-sm" type="button" data-disconnect="{{ c.id }}">Disconnect</button>

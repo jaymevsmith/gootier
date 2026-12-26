@@ -16,6 +16,7 @@
 {% endblock %}
 
 {% block content %}
+<div id="post-tabs-mark" aria-hidden="true"></div>
 <nav class="post-tabs" aria-label="Posts by state">
   {% for t in tabs %}<a href="/scheduled?tab={{ t.key }}" {% if t.key == tab %}aria-current="page"{% endif %}>{{ t.label }} <span>{{ t.count }}</span></a>{% endfor %}
 </nav>
@@ -29,7 +30,7 @@
   <article class="card-x post-row"><div class="card-x-body">
     <p class="post-when">{% if p.scheduled_at %}<time datetime="{{ p.scheduled_at }}" data-local>{{ p.scheduled_at }}</time>{% else %}Posted straight away{% endif %}</p>
     <div class="post-body">
-      {% if p.image_url %}<img src="{{ p.image_url }}" alt="" loading="lazy">{% elif p.video_url %}<video src="{{ p.video_url }}" preload="metadata" muted playsinline></video>{% endif %}
+      {% if p.image_url %}<img src="{{ p.image_url }}" alt="" loading="lazy">{% elif p.video_url %}<video src="{{ p.video_url }}#t=0.1" preload="metadata" muted playsinline></video>{% endif %}
       <p>{{ p.text[:240] }}{% if p.text|length > 240 %}&hellip;{% endif %}</p>
     </div>
     {% if p.note %}<p>{{ p.note }}</p>{% endif %}
@@ -67,6 +68,8 @@
 {% block scripts %}
 <script>
 document.querySelectorAll('time[data-local]').forEach(t => { t.textContent = new Date(t.dateTime).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}); });
+new IntersectionObserver(([mark]) => document.querySelector('.post-tabs').classList.toggle('is-stuck', mark.boundingClientRect.top < 0))
+  .observe(document.getElementById('post-tabs-mark'));
 async function act(btn, ask, call) {
   if (ask && !await TJ.confirm(ask, { title: 'Are you sure?', okLabel: 'Yes, cancel it', danger: true })) return;
   const restore = TJ.btnLoading(btn, 'Working…');

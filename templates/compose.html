@@ -34,7 +34,7 @@
               {% for c in connections %}
               <label class="form-check m-0">
                 <input class="form-check-input" type="checkbox" name="conn" value="{{ c.id }}" data-platform="{{ c.platform }}" {% if c.status != "active" %}disabled{% endif %} id="conn-{{ c.id }}">
-                <span class="form-check-label small">
+                <span class="form-check-label">
                   {% if c.platform == 'facebook' %}<i class="fab fa-facebook me-1" style="color:#1877f2;"></i>{% endif %}
                   {{ c.account_name }} ({{ {"facebook": "Facebook", "instagram": "Instagram", "linkedin": "LinkedIn", "youtube": "YouTube", "tiktok": "TikTok"}[c.platform] }}){% if c.status != "active" %}, <a href="/connections?connect={{ c.platform }}">reconnect</a>{% endif %}
                 </span>
@@ -114,7 +114,7 @@
         <h6><i class="fas fa-eye me-2 text-muted"></i>Preview</h6>
       </div>
       <div class="card-x-body">
-        <div id="preview-card" style="border:1px solid var(--g-border-soft); border-radius:12px; padding:1rem; background:#fff;">
+        <div id="preview-card" style="border:1px solid var(--g-border-soft); border-radius:12px; padding:1rem; background:var(--g-surface);">
           <div class="d-flex align-items-center mb-2">
             <div class="stat-icon stat-icon-indigo me-2" style="width:36px;height:36px;font-size:.85rem;">
               {{ user.username[:1]|upper }}
@@ -192,7 +192,7 @@
               <a href="/assets" target="_blank" class="ms-auto small">Manage library &nearr;</a>
             </label>
             <div id="vid-asset-picker" class="d-flex gap-2 flex-wrap"
-                 style="min-height:64px; padding:.5rem; background:#fafbfd; border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
+                 style="min-height:64px; padding:.5rem; background:var(--g-surface-sunk, #fafbfd); border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
               <span class="text-muted small m-2">Loading your library…</span>
             </div>
           </div>
@@ -286,7 +286,7 @@
               <a href="/assets" target="_blank" class="ms-auto small">Manage library &nearr;</a>
             </label>
             <div id="img-asset-picker" class="d-flex gap-2 flex-wrap"
-                 style="min-height:64px; padding:.5rem; background:#fafbfd; border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
+                 style="min-height:64px; padding:.5rem; background:var(--g-surface-sunk, #fafbfd); border:1px dashed var(--g-border); border-radius:var(--g-radius-md);">
               <span class="text-muted small m-2">Loading your library…</span>
             </div>
           </div>
@@ -381,17 +381,17 @@ form?.addEventListener('change', () => {
 document.getElementById('media-file')?.addEventListener('change', async (e) => {
   const file = e.target.files[0], says = document.getElementById('media-status'), go = form.querySelector('button[type=submit]');
   if (!file) return;
-  says.textContent = 'Uploading and checking…'; go.disabled = true;
+  says.classList.remove('is-refused'); says.textContent = 'Uploading and checking…'; go.disabled = true;
   const body = new FormData(); body.append('file', file);
   try {
     const r = await fetch('/api/media/files', { method: 'POST', body });
     const got = await r.json().catch(() => ({}));
-    if (!r.ok) { says.textContent = got.detail || 'That upload did not work. Please try again.'; e.target.value = ''; return; }
+    if (!r.ok) { says.classList.add('is-refused'); says.textContent = got.detail || 'That upload did not work. Please try again.'; e.target.value = ''; return; }
     form.image_url.value = got.kind === 'image' ? got.url : '';
     form.video_url.value = got.kind === 'video' ? got.url : '';
     form.image_url.dispatchEvent(new Event('input'));
     says.textContent = got.kind === 'image' ? 'Picture ready.' : 'Video ready.';
-  } catch { says.textContent = 'The connection dropped. Please try again.'; } finally { go.disabled = false; }
+  } catch { says.classList.add('is-refused'); says.textContent = 'The connection dropped. Please try again.'; } finally { go.disabled = false; }
 });
 
 form?.addEventListener('submit', async (e) => {
@@ -488,7 +488,7 @@ function imgRenderAssetPicker() {
   }
   imgAssetPicker.innerHTML = imgAssetsState.map(a => `
     <label class="d-flex align-items-center gap-2 px-2 py-1"
-           style="border:1px solid var(--g-border-soft); border-radius:8px; background:white; cursor:pointer;">
+           style="border:1px solid var(--g-border-soft); border-radius:8px; background:var(--g-surface); cursor:pointer;">
       <input type="checkbox" class="form-check-input m-0 img-ref-check" value="${a.id}">
       <img src="${a.file_url}" alt="${a.name}" style="width:36px;height:36px;object-fit:cover;border-radius:4px;">
       <span class="small">${a.name}</span>
@@ -682,7 +682,7 @@ function vidRenderAssetPicker() {
   // Radio buttons — only one reference image for video
   vidAssetPicker.innerHTML = vidAssetsState.map((a, i) => `
     <label class="d-flex align-items-center gap-2 px-2 py-1"
-           style="border:1px solid var(--g-border-soft); border-radius:8px; background:white; cursor:pointer;">
+           style="border:1px solid var(--g-border-soft); border-radius:8px; background:var(--g-surface); cursor:pointer;">
       <input type="radio" name="vid-ref" class="form-check-input m-0 vid-ref-radio" value="${a.id}" ${i === 0 ? 'checked' : ''}>
       <img src="${a.file_url}" alt="${a.name}" style="width:48px;height:48px;object-fit:cover;border-radius:4px;">
       <div>

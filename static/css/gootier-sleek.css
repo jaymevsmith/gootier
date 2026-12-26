@@ -6,6 +6,7 @@
    ============================================================ */
 
 :root {
+  color-scheme: dark;
   /* Retone the shared tokens — most components inherit for free */
   --g-bg:           #07080d;
   --g-bg-elev:      #0e1018;
