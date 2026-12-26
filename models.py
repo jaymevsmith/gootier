@@ -302,6 +302,18 @@ class PostTarget(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class ConnectFailure(Base):
+    """The last try to connect a platform, when it failed. Gone once one succeeds."""
+    __tablename__ = "connect_failures"
+    __table_args__ = (UniqueConstraint("user_id", "platform", name="uq_connect_failure"),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    platform = Column(String, nullable=False)      # the sign-in flow: facebook covers Instagram
+    reason = Column(String, nullable=False)        # a key of friendly_connect.MESSAGES, never provider text
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class DataDeletionRequest(Base):
     __tablename__ = "data_deletion_requests"
 

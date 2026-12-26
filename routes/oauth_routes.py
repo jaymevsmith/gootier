@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, object_session
 from auth import SECRET_KEY, get_current_user_optional
 from database import get_db
 from models import User, log_action
-from services import connections, meta_graph
+from services import connect_notices, connections, meta_graph
 from services.account_reclaim import reclaim
 from services.platform_cards import may_connect
 from services.env_config import get_env
@@ -66,11 +66,18 @@ def _state_ok(state: str, purpose: str, expected_user_id: int) -> bool:
             and 0 <= time.time() - int(parts[2]) <= STATE_SECONDS)
 
 
+def _state_user(state: str, purpose: str) -> Optional[int]:
+    """Who a state was made for, if it is one of ours and still fresh."""
+    owner = (state or "").split(":")[1:2]
+    return int(owner[0]) if owner and owner[0].isdigit() and _state_ok(state, purpose, int(owner[0])) else None
+
+
 def _expiry(token: dict, key: str = "expires_in") -> Optional[datetime]:
     return datetime.utcnow() + timedelta(seconds=int(token[key])) if token.get(key) else None
 
 
 def _connected(db: Session, user: User, platform: str, names: list[str]) -> RedirectResponse:
+    connect_notices.clear(db, user.id, platform)
     log_action(db, user, "CREATE", "SocialConnection", detail=f"{platform}: {len(names)} connected")
     response = RedirectResponse(url="/connections", status_code=303)
     response.headers["Cache-Control"] = "no-store"
@@ -88,7 +95,8 @@ def _connect_user(user: Optional[User], platform: str = "") -> User:
 
 def _check_callback(platform: str, user: Optional[User], code: str, state: str, error: str) -> None:
     """Every connect callback starts here."""
-    user = _connect_user(user)
+    if user is None:
+        raise ConnectProblem("signed_out", user_id=_state_user(state, platform))
     if error:
         raise ConnectProblem(reason_for_error(error, platform))
     if not code or not _state_ok(state, platform, user.id):

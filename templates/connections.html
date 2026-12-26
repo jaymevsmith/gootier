@@ -22,6 +22,7 @@
       <button class="btn btn-soft btn-sm" type="button" data-disconnect="{{ c.id }}">Disconnect</button>
     </div>
     {% endfor %}
+    {% if p.failed %}<p class="connect-failed" role="status"><strong>Your last try did not connect.</strong> {{ p.failed }}</p>{% endif %}
     {% if p.open %}<a class="btn {{ 'btn-soft' if p.accounts and not p.lapsed else 'tj-grad-btn' }}" href="{{ p.start }}">{% if p.lapsed %}Sign in with {{ p.label }}{% elif p.accounts %}Add or refresh an account{% else %}Connect {{ p.label }}{% endif %}</a>
     {% else %}<p class="connect-soon"><strong>Coming soon.</strong> We are waiting for {{ p.label }} to approve Gootier.</p>{% endif %}
     <details {% if p.key == wanted %}open{% endif %}><summary>How to connect {{ p.label }}</summary>

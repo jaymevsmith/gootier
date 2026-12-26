@@ -5,8 +5,10 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from models import SocialConnection, User
+from services import connect_notices
 from services.connections import NOTICE_DAYS, lapses_at
 from services.env_config import get_env
+from services.friendly_connect import sentence
 
 META_STEPS = [
     "Make sure you manage a Facebook Page. Gootier posts to Pages, not personal profiles.",
@@ -30,6 +32,7 @@ PLATFORMS = [
      ["Choose Connect and sign in to TikTok.", "Leave every permission on and choose Continue.", "When a post is due, open TikTok and tap the notification to post it."]),
 ]
 VIDEO = {"facebook": "meta", "instagram": "meta"}
+FLOW = {"instagram": "facebook"}        # Instagram is connected by signing in with Facebook
 
 
 def open_platforms(db: Session, user: User) -> set[str]:
@@ -68,11 +71,13 @@ def cards(db: Session, user: User) -> list[dict]:
     now, allowed = datetime.utcnow(), open_platforms(db, user)
     rows = db.query(SocialConnection).filter(SocialConnection.user_id == user.id, SocialConnection.is_active.is_(True)).order_by(
         SocialConnection.id).all()
+    failed = connect_notices.reasons(db, user.id)
     out = []
     for key, label, icon, env, start, does, steps in PLATFORMS:
         accounts = [_account(c, now) for c in rows if c.platform == key]
         video = f"/static/videos/connect-{VIDEO.get(key, key)}"
         out.append({"key": key, "label": label, "icon": icon, "start": start, "does": does, "steps": steps, "accounts": accounts,
                     "open": (key in allowed or bool(accounts)) and bool(get_env(env, "", db=db)), "lapsed": any(a["state"] == "reconnect" for a in accounts),
+                    "failed": sentence(flow, failed[flow]) if (flow := FLOW.get(key, key)) in failed else None,
                     "video": video if Path(f".{video}.mp4").exists() else None})
     return out

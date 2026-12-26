@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from auth import hash_password
 from models import (
-    EmailBlast, HandoffToken, MediaUploadLink, PostTarget, SocialConnection, SocialPost, User, log_action,
+    ConnectFailure, EmailBlast, HandoffToken, MediaUploadLink, PostTarget, SocialConnection, SocialPost, User, log_action,
 )
 from services.connections import erase
 from services.publishing.engine import OPEN, rollup
@@ -46,6 +46,7 @@ def reclaim(db: Session, user: User, *, proof: str = "The caller", **link) -> bo
     user.calendar_token = None                       # a fresh one is made when the calendar is next opened
     for conn in db.query(SocialConnection).filter(SocialConnection.user_id == user.id):
         erase(conn)
+    db.query(ConnectFailure).filter(ConnectFailure.user_id == user.id).delete()
     # Each channel of a post waits on its own: reconnecting one must not send old words.
     mine = db.query(SocialPost.id).filter(SocialPost.user_id == user.id)
     waiting = db.query(PostTarget).filter(PostTarget.post_id.in_(mine.scalar_subquery()), PostTarget.status.in_(OPEN))
