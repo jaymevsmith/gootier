@@ -14,6 +14,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 
+from services import motion_guidance
 from services.env_config import get_env
 
 # ---------------------------------------------------------------------------
@@ -395,7 +396,8 @@ def build_video_payload(model: dict, prompt: str, ref_url: str,
 
     base = {
         "image_url": ref_url,
-        "prompt": prompt,
+        # What the model receives; the MediaJob keeps the customer's own words.
+        "prompt": motion_guidance.video_prompt(prompt),
         "duration": _normalize_video_duration(endpoint, duration_seconds),
     }
 
