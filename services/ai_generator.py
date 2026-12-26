@@ -3,6 +3,7 @@ from typing import List, Optional
 
 from anthropic import Anthropic
 
+from services import motion_guidance
 from services.env_config import get_env
 
 DEFAULT_MODEL = "claude-sonnet-5"
@@ -45,6 +46,7 @@ Rules:
   and demos, "mascot" for brand-voice posts.
 - Spread items across the requested schedule window. No two items at the same timestamp.
 - If schedule is unspecified, use null for scheduled_at (immediate publish)."""
+_SYSTEM_PROMPT += motion_guidance.FOR_CAMPAIGN
 
 
 def _client() -> Anthropic:
@@ -108,6 +110,7 @@ Rules:
   upbeat but laid-back" beats "happy music".  Return null if the brief explicitly
   says no music or the clips already carry their own audio narrative.
 - Every rationale field should be 1 short sentence — used for explainability."""
+_VIDEO_PLANNER_SYSTEM += motion_guidance.FOR_VIDEO_PLAN
 
 
 def plan_video_compose(brief: str, clip_meta: List[dict],
