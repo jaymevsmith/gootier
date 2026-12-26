@@ -1552,3 +1552,7 @@ after one page load.
 
 **Update, 2026-12-26:** YouTube Data API v3 is now enabled in `gootier-oauth`, with the user's yes. The
 console shows "API Enabled". The connection itself is not proven yet: the user still has to retry it.
+
+**YouTube connected, 2026-12-26 09:10 UTC:** connection id 5, channel "Biztek Dot IO", user 9, with a
+refresh token saved. The app is in Google's Testing mode, so this connection ends after 7 days. No
+video upload has been tried.
