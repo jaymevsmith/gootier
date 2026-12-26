@@ -40,17 +40,28 @@ _WINS = ("Where it disagrees with the schema, the rules or the request, those "
 FOR_VIDEO_PLAN = (
     "\n\nHow the finished video should move and end. " + _WINS + "\n\n" + PLANNER_TEXT)
 
+# A campaign video_prompt becomes one clip of a few seconds, so the planner
+# text (several beats, captions, a long hold) does not fit there.
+CAMPAIGN_CLIP_TEXT = (
+    "Each video_prompt is one short clip of about 5 seconds. Write one action, "
+    "by a person or a hand, that leads to the finished result the customer "
+    "wants. " + MOTION_LINE + " Draw no words, logos or numbers in the picture. "
+    "Invent nothing beyond the brief.")
+
 FOR_CAMPAIGN = (
     "\n\nEmails cannot run motion. When an email shows a product or service in "
     "use, show the finished result as a still picture.\n\n"
     "The guidance below applies only to video_prompt values, not to posts, "
     "emails or image prompts. It does not make more items need a video. "
-    + _WINS + "\n\n" + PLANNER_TEXT)
+    + _WINS + "\n\n" + CAMPAIGN_CLIP_TEXT)
 
 
 def video_prompt(prompt: str) -> str:
     """The text to send to the video model: the customer's words first and
-    unchanged, then the motion line. Left out, silently, when it does not fit."""
+    unchanged, then the motion line. Left out, silently, when it does not fit
+    or the prompt already carries it."""
+    if MOTION_LINE in prompt:
+        return prompt
     combined = f"{prompt}\n\n{LEAD}{MOTION_LINE}"
     # UTF-16 units, the stricter of the usual ways of counting.
     if len(combined.encode("utf-16-le")) // 2 > VIDEO_PROMPT_ROOM:

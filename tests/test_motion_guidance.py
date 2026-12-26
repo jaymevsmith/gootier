@@ -24,6 +24,14 @@ def test_words_come_first_and_unchanged():
     assert mg.video_prompt("pan left") == f"pan left\n\n{LEAD}{mg.MOTION_LINE}"
 
 
+def test_a_prompt_that_already_has_the_line_is_not_given_it_twice():
+    prompt = f"A hand opens the box. {mg.MOTION_LINE}"
+    assert mg.video_prompt(prompt) == prompt
+    model = media.resolve_model("video", "kling-2.1-pro")
+    payload = media.build_video_payload(model, prompt, "https://x/a.png")
+    assert payload["prompt"] == prompt
+
+
 def test_added_only_when_it_fits():
     room = mg.VIDEO_PROMPT_ROOM - len(mg.video_prompt("a")) + 1
     assert mg.video_prompt("x" * room).endswith(mg.MOTION_LINE)
@@ -76,7 +84,13 @@ def test_campaign_gets_it_for_video_prompts_only(monkeypatch):
     monkeypatch.setattr(ai_generator, "_client", lambda: client)
     ai_generator.generate_campaign(plan="a plan", count=1)
     system = client.sent["system"][0]["text"]
-    assert system.endswith(mg.PLANNER_TEXT)
+    assert system.endswith(mg.CAMPAIGN_CLIP_TEXT)
+    assert mg.MOTION_LINE in system
+    assert mg.PLANNER_TEXT not in system
+    assert "one short clip" in system
+    assert "no words, logos or numbers" in system
+    assert "does not make more items need a video" in system
+    assert "those win" in system
     assert "only to video_prompt values" in system
     assert "Emails cannot run motion" in system
     assert "finished result as a still picture" in system
