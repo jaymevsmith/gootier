@@ -1503,3 +1503,26 @@ PR 25 merged as `38656da` after the owner's yes; Railway deployment `b7b7f549-20
 **Next:** PR 26 (`9d9d7e7`, 535 tests) still targets `feat/public-pages`: change its base to `main` before merging. It waits for the storage bucket and the owner's yes.
 
 **Trap:** the manifest is at `/static/manifest.webmanifest`; `/manifest.webmanifest` is a 404 and always was. The desktop app's built-in browser fails to register `/sw.js`; check the service worker in real Chrome.
+
+## Google app settings filled in (2026-12-26)
+
+Settings only, no code change and no deploy. Done in Google Cloud project `gootier-oauth`
+(open it with the jhomeautomation Google account), with the user's approval.
+
+- **Branding page:** home page `https://gootier.biztek.io`, privacy `https://gootier.biztek.io/privacy`,
+  terms `https://gootier.biztek.io/terms`. `biztek.io` added to the authorized domains next to
+  `jhomeautomation.com`.
+- **Client `gootier-oauth`, return addresses:** added `https://gootier.biztek.io/oauth/youtube/callback`
+  and `https://gootier.biztek.io/oauth/google/callback`. The two `gootier.jhomeautomation.com` addresses
+  and `http://localhost:8002/oauth/google/callback` are still there.
+- **Checked:** Google's sign-in address accepts all four live addresses and refuses a made-up one.
+  This supersedes the note above that the `gootier.biztek.io` YouTube address is not registered.
+
+The app still **uses** the old addresses: `YOUTUBE_OAUTH_REDIRECT` and `GOOGLE_AUTH_REDIRECT` were not
+changed. Switch those two only as part of the callback move, then test a real connection before removing
+the old addresses from Google.
+
+**Still open on the Google app:** it is in Testing mode (listed testers only, connections end after 7
+days); no logo; support email is `jhomeautomation@gmail.com`; YouTube scopes are not listed under Data
+Access; ownership of `biztek.io` in Google Search Console was not checked and is needed for
+verification; nothing has been submitted for review.
