@@ -425,3 +425,155 @@ def test_disconnecting_youtube_forgets_the_video_ids_in_targets_too(db, monkeypa
     run(connections.disconnect(db, conn))
     gone = targets(db, row)[0]
     assert (gone.status, gone.external_id, gone.url, gone.provider_ref) == ("published", None, None, None)
+
+
+# ---- a worker in flight must not undo what happened meanwhile
+
+def reclaim_elsewhere(test_engine, user_id):
+    from sqlalchemy.orm import Session
+    from models import User
+    from services.account_reclaim import reclaim
+    with Session(bind=test_engine) as other:
+        assert reclaim(other, other.get(User, user_id))
+
+
+def during_send(monkeypatch, test_engine, user_id, result):
+    class Reclaimed(Fake):
+        async def start(self, job):
+            reclaim_elsewhere(test_engine, user_id)
+            return result
+    monkeypatch.setitem(engine.PLATFORMS, "linkedin", Reclaimed())
+
+
+def unproven(db):
+    owner = user(db)
+    owner.is_verified = False
+    db.commit()
+    return owner
+
+
+@pytest.mark.parametrize("result", [Result("retry", code="busy", message="x"), Result("processing", ref="r"),
+                                    Result("failed", code="refused", message="x"), Result("needs_approval")])
+def test_a_reclaim_during_a_send_stays_cancelled(db, test_engine, monkeypatch, result):
+    owner = unproven(db)
+    row = post(db, owner, [connection(db, owner, "linkedin")], text="someone else's words")
+    during_send(monkeypatch, test_engine, owner.id, result)
+    run(engine.process_due(db))
+    assert targets(db, row)[0].status == "cancelled"
+    assert db.get(SocialPost, row.id).status == "cancelled"
+
+
+def test_a_post_that_really_went_out_during_a_reclaim_is_recorded(db, test_engine, monkeypatch):
+    owner = unproven(db)
+    row = post(db, owner, [connection(db, owner, "linkedin")])
+    during_send(monkeypatch, test_engine, owner.id, Result("published", external_id="urn:1"))
+    run(engine.process_due(db))
+    done = targets(db, row)[0]
+    assert (done.status, done.external_id) == ("published", "urn:1")
+
+
+# ---- once TikTok has the file, never "not sent"
+
+def tiktok_processing(db):
+    owner = user(db)
+    row = post(db, owner, [connection(db, owner, "tiktok")])
+    target = targets(db, row)[0]
+    target.status, target.provider_ref, target.processing_since = "processing", "pub1", datetime.utcnow()
+    db.commit()
+    return row
+
+
+@pytest.mark.parametrize("failure", ["reconnect", "setup"])
+def test_a_renewal_failure_while_tiktok_processes_keeps_watching(db, monkeypatch, failure):
+    from services.connections import ReconnectNeeded, RenewalFailed
+
+    async def boom(db, conn_id):
+        raise ReconnectNeeded("expired") if failure == "reconnect" else RenewalFailed("s", "invalid_client")
+
+    monkeypatch.setattr(engine, "fresh_token", boom)
+    row = tiktok_processing(db)
+    seen = send(db, row)
+    assert (seen.status, seen.error_code, seen.provider_ref) == ("processing", None, "pub1")
+    seen.processing_since = datetime.utcnow() - timedelta(minutes=31)
+    db.commit()
+    ended = send(db, row)
+    assert (ended.status, ended.error_code, ended.message) == ("failed", "timeout", engine.UNKNOWN)
+
+
+@pytest.mark.parametrize("code", ["invalid_publish_id", "something_new", "access_token_invalid", "invalid_client"])
+def test_an_error_from_the_tiktok_status_check_keeps_watching(db, monkeypatch, code):
+    Provider(("POST", "status/fetch", R(400, json={"error": {"code": code}}))).install(monkeypatch)
+    assert send(db, tiktok_processing(db)).status == "processing"
+
+
+def test_tiktok_saying_the_access_was_removed_is_final(db, monkeypatch):
+    Provider(("POST", "status/fetch", R(200, json={"data": {"status": "FAILED", "fail_reason": "auth_removed"},
+                                                  "error": {"code": "ok"}}))).install(monkeypatch)
+    done = send(db, tiktok_processing(db))
+    assert (done.status, done.error_code) == ("failed", "reconnect")
+
+
+# ---- more shapes of "our side"
+
+def meta(message, code, **more):
+    return R(400, json={"error": {"message": message, "type": "OAuthException", "code": code, **more}})
+
+
+@pytest.mark.parametrize("resp,platform,kind", [
+    (meta("Error validating client secret.", 1), "facebook", "setup"),
+    (meta("API access blocked.", 200), "instagram", "setup"),
+    (meta("Error validating verification code. Please make sure your redirect_uri is identical.", 100,
+          error_subcode=36008), "facebook", "setup"),
+    (R(400, json={"error": "redirect_uri_mismatch"}), "youtube", "setup"),
+    (meta("An unknown error has occurred.", 1), "facebook", None),
+    (meta("(#200) Requires pages_manage_posts permission to manage the object", 200), "facebook", None),
+    (meta("Invalid verification code format.", 100), "facebook", None),
+    (meta("API access blocked.", 200), "linkedin", None),
+])
+def test_more_setup_shapes(resp, platform, kind):
+    assert classify(resp, platform)[0] == kind
+
+
+def test_blocked_api_access_does_not_blame_the_permission_boxes(db, monkeypatch):
+    Provider(("POST", "/feed", meta("API access blocked.", 200))).install(monkeypatch)
+    owner = user(db)
+    done = send(db, post(db, owner, [connection(db, owner, "facebook")]))
+    assert (done.error_code, done.message) == ("setup", SETUP_MESSAGE)
+
+
+# ---- sweep and preparation
+
+def test_sweep_does_not_overwrite_a_result_recorded_meanwhile(db, test_engine):
+    from sqlalchemy import event, text
+    owner = user(db)
+    row = post(db, owner, [connection(db, owner, "linkedin")])
+    target = targets(db, row)[0]
+    target.status, target.claimed_at = "publishing", datetime.utcnow() - timedelta(minutes=16)
+    db.commit()
+    done = []
+
+    def slip_in(conn, cursor, statement, *a):
+        if statement.startswith("UPDATE post_targets") and not done:
+            done.append(1)
+            with test_engine.begin() as other:
+                other.execute(text("UPDATE post_targets SET status='published'"))
+
+    event.listen(test_engine, "before_cursor_execute", slip_in)
+    try:
+        engine.sweep(db)
+    finally:
+        event.remove(test_engine, "before_cursor_execute", slip_in)
+    assert done and targets(db, row)[0].status == "published"
+
+
+def test_an_error_while_preparing_media_ends_the_target(db, monkeypatch, caplog):
+    async def boom(db, post):
+        raise ValueError("https://secret.example/?token=SECRET")
+
+    monkeypatch.setattr(engine, "_media", boom)
+    owner = user(db)
+    row = post(db, owner, [connection(db, owner, "linkedin")])
+    with caplog.at_level(logging.INFO, logger="gootier"):
+        done = send(db, row)
+    assert done.status == "failed" and "nothing was posted" in done.message
+    assert "ValueError" in caplog.text and "SECRET" not in caplog.text

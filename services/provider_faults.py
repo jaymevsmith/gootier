@@ -20,10 +20,14 @@ SETUP_REASONS = (
     "SERVICE_DISABLED", "accessNotConfigured", "API_KEY_INVALID",                       # Google
     "invalid_client", "invalid_client_id", "invalid_client_secret", "unauthorized_client",
     "deleted_client", "org_internal", "invalid_scope", "unauthorized_scope_error",      # OAuth
+    "redirect_uri_mismatch",
     "url_ownership_unverified", "unaudited_client_can_only_post_to_private_accounts",   # TikTok
 )
 # Meta answers with numbers: 3 the app lacks the capability, 101 bad app id or secret, 191 bad redirect.
 META_SETUP = ("3", "101", "191")
+# Meta reuses 1, 100 and 200 for other things, so for these the wording decides.
+META_SETUP_WORDING = (("1", "validating client secret"), ("100", "redirect_uri is identical"),
+                      ("200", "api access blocked"))
 
 
 def safe_code(value) -> str:
@@ -60,7 +64,21 @@ def classify_codes(codes: list[str], platform: str = "") -> tuple[Optional[str],
 
 
 def classify(resp: httpx.Response, platform: str = "") -> tuple[Optional[str], str]:
-    return classify_codes(reason_codes(resp), platform)
+    found = classify_codes(reason_codes(resp), platform)
+    if found[0] is None and platform in ("facebook", "instagram"):
+        code = _meta_wording(resp)
+        if code:
+            return "setup", code
+    return found
+
+
+def _meta_wording(resp: httpx.Response) -> str:
+    try:
+        error = resp.json()["error"]
+        code, message = safe_code(error.get("code")), str(error.get("message", "")).lower()
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return ""
+    return code if any(code == c and words in message for c, words in META_SETUP_WORDING) else ""
 
 
 def log_setup(platform: str, code: str) -> None:

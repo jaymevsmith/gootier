@@ -26,6 +26,8 @@ REFRESH_EARLY = {"youtube": timedelta(minutes=2), "tiktok": timedelta(minutes=10
 
 
 class ReconnectNeeded(Exception):
+    final = False       # True: the platform also says this post failed
+
     def __init__(self, reason: str = "expired"):
         super().__init__(reason)
         self.reason = reason

@@ -83,31 +83,33 @@ def rollup(db: Session, post: SocialPost) -> None:
 
 
 def _record(db: Session, target: PostTarget, result: Result, now: datetime) -> None:
-    target.message, target.error_code = result.message, result.code
-    target.provider_ref = result.ref or target.provider_ref
+    """Writes the result only if the target is still ours: it may have been cancelled or swept
+    while the platform was answering. Something that did go out is recorded whatever happened."""
+    changes = {"message": result.message, "error_code": result.code,
+               "provider_ref": result.ref or target.provider_ref, "status": result.state}
     if result.state == "retry":
-        target.attempts += 1
-        target.processing_since = None
-        if target.attempts >= MAX_ATTEMPTS:
-            target.status = "failed"
-            target.message = f"This could not be sent after {MAX_ATTEMPTS} tries. Please post it again later."
+        changes.update(attempts=target.attempts + 1, processing_since=None)
+        if changes["attempts"] >= MAX_ATTEMPTS:
+            changes.update(status="failed",
+                           message=f"This could not be sent after {MAX_ATTEMPTS} tries. Please post it again later.")
         else:
-            wait = timedelta(hours=24) if result.code == "daily_limit" else timedelta(minutes=5 * 3 ** (target.attempts - 1))
-            target.status, target.next_attempt_at = "queued", now + wait
-        return
-    target.status = result.state
-    if result.state == "processing":
-        target.processing_since = target.processing_since or now
-        target.next_attempt_at = now + timedelta(seconds=50)
-        if now - target.processing_since > PROCESSING_LIMIT:
-            target.status, target.error_code, target.message = "failed", "timeout", UNKNOWN
+            wait = timedelta(hours=24) if result.code == "daily_limit" else timedelta(minutes=5 * 3 ** target.attempts)
+            changes.update(status="queued", next_attempt_at=now + wait)
+    elif result.state == "processing":
+        since = target.processing_since or now
+        changes.update(processing_since=since, next_attempt_at=now + timedelta(seconds=50))
+        if now - since > PROCESSING_LIMIT:
+            changes.update(status="failed", error_code="timeout", message=UNKNOWN)
     elif result.state == "needs_approval":
-        target.approved_at = target.processing_since = None
         opts = json.loads(target.options_json or "{}")
         opts.pop("privacy_level", None)
-        target.options_json = json.dumps(opts)
+        changes.update(approved_at=None, processing_since=None, options_json=json.dumps(opts))
     elif result.state in DONE_OK:
-        target.external_id, target.url, target.published_at = result.external_id, result.url, now
+        changes.update(external_id=result.external_id, url=result.url, published_at=now)
+    row = db.query(PostTarget).filter(PostTarget.id == target.id)
+    if result.state not in DONE_OK:
+        row = row.filter(PostTarget.status == "publishing")
+    row.update(changes, synchronize_session=False)
 
 
 async def _media(db: Session, post: SocialPost):
@@ -151,6 +153,11 @@ async def run_target(db: Session, target_id: int, from_status: str, now: Optiona
                 options=json.loads(target.options_json or "{}")))
         except MediaProblem as exc:
             media, problem = (None, None), str(exc)
+        except Exception as exc:        # left queued it would be tried for ever, ahead of everything else
+            db.rollback()
+            logger.error("target %s: preparing media failed (%s)", target_id, type(exc).__name__)
+            media, problem = (None, None), ("The picture or video for this post could not be prepared, "
+                                            "so nothing was posted. Please add it again.")
     if not claim(db, target_id, from_status, now):
         return                                      # another worker has it
     db.refresh(target)
@@ -158,7 +165,6 @@ async def run_target(db: Session, target_id: int, from_status: str, now: Optiona
         result = Result("failed", code="media", message=problem)
     else:
         result = await _attempt(db, target, post, media, from_status)
-    db.refresh(target)          # a long upload may have been swept meanwhile; the real result wins
     _record(db, target, result, now)
     db.commit()
     rollup(db, post)
@@ -169,22 +175,28 @@ async def _attempt(db, target, post, media, from_status) -> Result:
     if conn is None or conn.user_id != post.user_id:
         return Result("failed", code="reconnect", message=f"{module.label} needs to be connected again.")
     busy = Result("retry", code="busy", message=f"{module.label} is not answering. Gootier will try again shortly.")
-    if from_status == "processing":                     # keep watching; never start a second upload
+    watching = from_status == "processing"    # the platform has the content: never say it was not sent
+    if watching:                              # keep watching; never start a second upload
         busy = Result("processing", ref=target.provider_ref)
     try:
         token = await fresh_token(db, conn.id)
         job = Job(connection=conn, token=token, text=post.content, link_url=post.link_url, image=media[0],
                   video=media[1], options=json.loads(target.options_json or "{}"), ref=target.provider_ref)
-        return await (module.poll(job) if from_status == "processing" else module.start(job))
+        return await (module.poll(job) if watching else module.start(job))
     except ReconnectNeeded as exc:
         db.refresh(conn)
         if conn.is_active:
             conn.status, conn.status_reason = "needs_reconnect", exc.reason
+        if watching and not exc.final:
+            return busy
         return Result("failed", code="reconnect", message=f"{module.label} needs to be connected again. Reconnect it, then retry this post.")
     except OutcomeUnknown:
         return Result("failed", code="outcome_unknown", message=UNKNOWN)
-    except RenewalFailed as exc:                        # before anything was sent
-        return setup_fault(target.platform, exc.setup_code) if exc.setup_code else busy
+    except RenewalFailed as exc:
+        if exc.setup_code:
+            fault = setup_fault(target.platform, exc.setup_code)
+            return busy if watching else fault
+        return busy
     except httpx.HTTPStatusError:                       # only the renewal raises these
         return busy
     except httpx.TransportError:
@@ -199,15 +211,21 @@ async def _attempt(db, target, post, media, from_status) -> Result:
 def sweep(db: Session, now: Optional[datetime] = None) -> None:
     """Close targets a dead worker left behind and approvals nobody gave."""
     now = now or datetime.utcnow()
-    stale = db.query(PostTarget).filter(PostTarget.status == "publishing", PostTarget.claimed_at < now - STALE_AFTER).all()
-    late = db.query(PostTarget).filter(PostTarget.status == "needs_approval", PostTarget.next_attempt_at < now - APPROVAL_LIMIT).all()
-    for target in stale:
-        target.status, target.error_code, target.message = "failed", "outcome_unknown", UNKNOWN
-    for target in late:
-        target.status, target.error_code = "failed", "approval_expired"
-        target.message = "This TikTok post was never approved, so it was not sent."
+    stale = [PostTarget.status == "publishing", PostTarget.claimed_at < now - STALE_AFTER]
+    late = [PostTarget.status == "needs_approval", PostTarget.next_attempt_at < now - APPROVAL_LIMIT]
+    closed = set()
+    for wanted, changes in (
+        (stale, {"error_code": "outcome_unknown", "message": UNKNOWN}),
+        (late, {"error_code": "approval_expired",
+                "message": "This TikTok post was never approved, so it was not sent."}),
+    ):
+        for target_id, post_id in db.query(PostTarget.id, PostTarget.post_id).filter(*wanted).all():
+            # The condition again: its worker may have recorded a result since the list was read.
+            if db.query(PostTarget).filter(PostTarget.id == target_id, *wanted).update(
+                    {"status": "failed", **changes}, synchronize_session=False):
+                closed.add(post_id)
     db.commit()
-    for post_id in {t.post_id for t in stale + late}:
+    for post_id in closed:
         rollup(db, db.get(SocialPost, post_id))
 
 

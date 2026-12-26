@@ -7,7 +7,7 @@ import httpx
 from services.connections import ReconnectNeeded
 from services.env_config import get_env
 from services.media_library import public_url
-from services.provider_faults import classify_codes, safe_code
+from services.provider_faults import classify_codes, log_setup, safe_code
 from services.publishing.types import Job, OutcomeUnknown, Result, final_call, http_client, setup_fault
 
 API = "https://open.tiktokapis.com/v2"
@@ -150,10 +150,14 @@ class TikTok:
         async with http_client() as client:
             resp = await client.post(f"{API}/post/publish/status/fetch/", headers=_headers(job.token), json={"publish_id": job.ref})
         code = _code(resp)
-        if code in ("rate_limit_exceeded", "internal_error", "internal", "unreadable"):
-            return Result("processing", ref=job.ref)
         if code != "ok":
-            return refusal(code)
+            # TikTok has the file and publishes it by itself: a failed check says nothing about that.
+            if code in GONE:
+                raise ReconnectNeeded("expired")
+            kind, reason = classify_codes([code], "tiktok")
+            if kind == "setup":
+                log_setup("tiktok", reason)
+            return Result("processing", ref=job.ref)
         data = resp.json()["data"]
         if data["status"] == "SEND_TO_USER_INBOX":
             return Result("delivered", ref=job.ref, message="Sent to your TikTok inbox. Open TikTok to add the caption and post it.")
@@ -161,5 +165,9 @@ class TikTok:
             ids = data.get("publicaly_available_post_id") or []     # TikTok's own spelling
             return Result("published", external_id=str(ids[0]) if ids else job.ref)
         if data["status"] == "FAILED":
-            return refusal(data.get("fail_reason") or "unknown")
+            try:
+                return refusal(data.get("fail_reason") or "unknown")
+            except ReconnectNeeded as exc:
+                exc.final = True
+                raise
         return Result("processing", ref=job.ref)
