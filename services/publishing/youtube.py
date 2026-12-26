@@ -43,6 +43,7 @@ def refusal(resp: httpx.Response) -> Result:
 
 class YouTube:
     label = "YouTube"
+    poll_publishes = False
 
     def validate(self, *, text, link_url, image, video, options) -> list[str]:
         problems, title = [], (options.get("title") or "").strip()

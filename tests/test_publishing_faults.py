@@ -570,7 +570,7 @@ def test_an_error_while_preparing_media_ends_the_target(db, monkeypatch, caplog)
     async def boom(db, post):
         raise ValueError("https://secret.example/?token=SECRET")
 
-    monkeypatch.setattr(engine, "_media", boom)
+    monkeypatch.setattr(engine, "prepare_media", boom)
     owner = user(db)
     row = post(db, owner, [connection(db, owner, "linkedin")])
     with caplog.at_level(logging.INFO, logger="gootier"):

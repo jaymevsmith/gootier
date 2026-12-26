@@ -399,7 +399,9 @@ def mcp_schedule_email_blast(req: ScheduleEmailBlastRequest, response: Response,
         recipient_list="\n".join(req.recipients),
         recipient_count=len(req.recipients),
         scheduled_at=_utc(req.scheduled_at),
-        status="pending",
+        # Sent inside this request: never "pending", so it cannot be moved, cancelled or sent twice.
+        status="pending" if req.scheduled_at else "sending",
+        claimed_at=None if req.scheduled_at else datetime.utcnow(),
     )
     db.add(blast)
     db.commit()

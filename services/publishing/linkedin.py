@@ -61,6 +61,7 @@ def _text(text: str, link_url, has_media: bool) -> str:
 
 class LinkedIn:
     label = "LinkedIn"
+    poll_publishes = True
 
     def validate(self, *, text, link_url, image, video, options) -> list[str]:
         problems = []

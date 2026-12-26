@@ -147,10 +147,11 @@ async def dashboard(
         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
     ).count()
     pending_posts = db.query(SocialPost).filter(
-        SocialPost.user_id == user.id, SocialPost.status == "pending",
+        SocialPost.user_id == user.id, SocialPost.status.in_(("pending", "publishing")),
     ).count()
     pending_blasts = db.query(EmailBlast).filter(
-        EmailBlast.user_id == user.id, EmailBlast.status == "pending",
+        EmailBlast.user_id == user.id,
+        ((EmailBlast.status == "pending") & EmailBlast.scheduled_at.isnot(None)) | (EmailBlast.status == "sending"),
     ).count()
     from datetime import timedelta
     from services.analytics import summarise_metrics

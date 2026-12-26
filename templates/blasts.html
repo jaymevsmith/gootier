@@ -114,6 +114,7 @@
           <td>{{ b.sent_count if b.status == 'sent' else b.recipient_count }}</td>
           <td class="small-meta font-monospace">
             {% if b.scheduled_at %}{{ b.scheduled_at.strftime('%Y-%m-%d %H:%M UTC') }}
+            {% elif b.status == 'pending' %}No send time, so it will not be sent
             {% else %}{{ b.created_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif %}
           </td>
           <td>{% if b.ai_generated %}<span class="hl hl-purple"><i class="fas fa-wand-magic-sparkles me-1"></i>AI</span>{% endif %}</td>

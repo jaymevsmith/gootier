@@ -108,9 +108,16 @@ def reschedule(db: Session, post: SocialPost, when: datetime) -> None:
 
 def cancel(db: Session, post: SocialPost) -> int:
     """Cancels the channels that have not been sent. Returns how many."""
-    stopped = db.query(PostTarget).filter(PostTarget.post_id == post.id, PostTarget.status.in_(WAITING)).update(
-        {"status": "cancelled"}, synchronize_session=False)
-    db.commit()
+    # A channel being sent right now is only marked: if it comes back unsent it is not tried
+    # again. The mark comes first, so its worker cannot slip in between the two updates.
+    mine = db.query(PostTarget).filter(PostTarget.post_id == post.id)
+    mine.filter(PostTarget.status.in_(WAITING + ("publishing", "processing"))).update(
+        {"cancel_asked": True}, synchronize_session=False)
+    stopped = mine.filter(PostTarget.status.in_(WAITING)).update({"status": "cancelled"}, synchronize_session=False)
+    if stopped:
+        db.commit()
+    else:
+        db.rollback()      # "already sent" is the answer, so nothing may change
     if stopped:
         engine.rollup(db, post)
     elif not db.query(PostTarget.id).filter(PostTarget.post_id == post.id).first():
@@ -132,7 +139,7 @@ def retry(db: Session, post: SocialPost, target: PostTarget) -> bool:
     db.query(SocialPost).filter(SocialPost.id == post.id).update({"status": "publishing"}, synchronize_session=False)
     changed = db.query(PostTarget).filter(PostTarget.id == target.id, PostTarget.status == "failed").update(
         {"status": "queued", "attempts": 0, "next_attempt_at": datetime.utcnow(), "error_code": None, "message": None,
-         "provider_ref": None, "processing_since": None}, synchronize_session=False)
+         "provider_ref": None, "processing_since": None, "cancel_asked": False}, synchronize_session=False)
     if changed != 1:
         db.rollback()
         return False

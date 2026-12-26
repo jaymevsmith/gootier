@@ -446,7 +446,9 @@ async def create_blast(
         recipient_list="\n".join(payload.recipients),
         recipient_count=len(payload.recipients),
         scheduled_at=to_utc_naive(payload.scheduled_at),
-        status="pending",
+        # Sent inside this request: never "pending", so it cannot be moved, cancelled or sent twice.
+        status="pending" if payload.scheduled_at else "sending",
+        claimed_at=None if payload.scheduled_at else datetime.utcnow(),
     )
     db.add(blast)
     db.commit()

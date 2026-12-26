@@ -94,6 +94,7 @@ def approval_problems(options: dict, info: dict, video) -> list[str]:
 
 class TikTok:
     label = "TikTok"
+    poll_publishes = False
 
     def validate(self, *, text, link_url, image, video, options) -> list[str]:
         problems = []

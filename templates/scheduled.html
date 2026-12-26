@@ -57,6 +57,7 @@
   <article class="card-x post-row"><div class="card-x-body">
     <p class="post-when">Email{% if b.scheduled_at %}, <time datetime="{{ b.scheduled_at.isoformat() }}Z" data-local>{{ b.scheduled_at.strftime('%b %d, %H:%M UTC') }}</time>{% endif %}</p>
     <p><strong>{{ b.subject }}</strong>, {{ b.recipient_count }} recipient{{ '' if b.recipient_count == 1 else 's' }}</p>
+    {% if b.status == "pending" and not b.scheduled_at %}<p>This email has no send time, so it will not be sent. Cancel it, then make a new one with a time.</p>{% endif %}
     {% if b.status == "sending" %}<p>Sending now.</p>{% else %}<button class="btn btn-soft btn-sm" type="button" data-cancel-blast="{{ b.id }}">Cancel email</button>{% endif %}
   </div></article>
 {% endfor %}

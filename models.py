@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, inspect, text,
+    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, false, inspect, text,
 )
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import relationship
@@ -298,6 +298,7 @@ class PostTarget(Base):
     error_code = Column(String, nullable=True)
     message = Column(Text, nullable=True)          # customer-safe sentence
     published_at = Column(DateTime, nullable=True)
+    cancel_asked = Column(Boolean, nullable=False, default=False, server_default=false())  # Cancel pressed mid-send
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -480,6 +481,7 @@ def _upgrade_media(conn):
     _safe_add_column(conn, "social_posts", "analytics_json",       "TEXT")
     _safe_add_column(conn, "social_posts", "analytics_fetched_at", "TIMESTAMP")
     _safe_add_column(conn, "email_blasts", "claimed_at",           "TIMESTAMP")
+    _safe_add_column(conn, "post_targets", "cancel_asked",         "BOOLEAN NOT NULL DEFAULT FALSE")
 
 
 def _seed_env_configs(db) -> None:

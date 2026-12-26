@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Iterable, Optional
 
 import httpx
+from sqlalchemy import case, or_
 from sqlalchemy.orm import Session
 
 from models import MediaJob, SocialConnection, SocialPost, PostTarget, User
@@ -26,6 +27,10 @@ MAX_ATTEMPTS = 3
 STALE_AFTER = timedelta(minutes=15)
 PROCESSING_LIMIT = timedelta(minutes=30)
 APPROVAL_LIMIT = timedelta(days=7)
+# AI video takes minutes and the longest page wait is about six; a job still unfinished
+# this long after it was asked for has stalled (or its webhook was lost).
+MEDIA_LIMIT = timedelta(hours=2)
+MEDIA_RECHECK = timedelta(minutes=1)
 DONE_OK = {"published", "delivered"}
 OPEN = {"queued", "publishing", "processing", "needs_approval"}
 UNKNOWN = "This may have gone out. Check the account before posting again."
@@ -62,6 +67,17 @@ def create_targets(db: Session, post: SocialPost, connections: Iterable[SocialCo
                           next_attempt_at=post.scheduled_at or datetime.utcnow()))
 
 
+def _poll_publishers() -> list[str]:
+    """Platforms where checking on a processing post is what publishes it."""
+    return [name for name, module in PLATFORMS.items() if getattr(module, "poll_publishes", False)]
+
+
+def _may_send(from_status: str):
+    """A cancelled target is only ever claimed to watch a file the platform already has."""
+    wanted = PostTarget.cancel_asked.isnot(True)
+    return wanted if from_status == "queued" else or_(wanted, ~PostTarget.platform.in_(_poll_publishers()))
+
+
 def claim(db: Session, target_id: int, from_status: str, now: datetime) -> bool:
     """True for exactly one caller, however many workers ask.
 
@@ -74,6 +90,7 @@ def claim(db: Session, target_id: int, from_status: str, now: datetime) -> bool:
     ).update({"status": "publishing"}, synchronize_session=False)
     changed = open_post and db.query(PostTarget).filter(
         PostTarget.id == target_id, PostTarget.status == from_status, PostTarget.next_attempt_at <= now,
+        _may_send(from_status),
     ).update({"status": "publishing", "claimed_at": now}, synchronize_session=False)
     if changed != 1:
         db.rollback()
@@ -181,12 +198,17 @@ def _record(db: Session, target: PostTarget, result: Result, now: datetime) -> N
     elif result.state in DONE_OK:
         changes.update(external_id=result.external_id, url=result.url, published_at=now)
     row = db.query(PostTarget).filter(PostTarget.id == target.id)
+    # Decided inside the UPDATE: Cancel may arrive while this is being written.
+    unsent = result.state in ("retry", "needs_approval") or (
+        result.state == "processing" and target.platform in _poll_publishers())
+    if unsent:
+        changes["status"] = case((PostTarget.cancel_asked.is_(True), "cancelled"), else_=changes["status"])
     if result.state not in DONE_OK:
         row = row.filter(PostTarget.status == "publishing")
     row.update(changes, synchronize_session=False)
 
 
-async def _media(db: Session, post: SocialPost):
+async def prepare_media(db: Session, post: SocialPost):
     """(image, video), "wait" while AI media is still rendering, or MediaProblem."""
     for slot in ("image", "video"):
         job_id = getattr(post, f"{slot}_job_id")
@@ -194,7 +216,10 @@ async def _media(db: Session, post: SocialPost):
             continue
         job = db.get(MediaJob, job_id)
         if job is not None and job.status in ("queued", "running"):
-            return "wait"
+            if datetime.utcnow() - job.created_at < MEDIA_LIMIT:
+                return "wait"
+            raise MediaProblem("The picture or video for this post was not ready in time, so nothing was posted. "
+                               "Check your library, then post it again.")
         if job is None or job.status != "done" or not job.result_url:
             raise MediaProblem("The picture or video for this post could not be made, so nothing was posted.")
         setattr(post, f"{slot}_url", job.result_url)
@@ -223,12 +248,22 @@ async def run_target(db: Session, target_id: int, from_status: str, now: Optiona
             target.next_attempt_at = post.scheduled_at
             db.commit()
             return
+    if target.cancel_asked and (from_status == "queued" or target.platform in _poll_publishers()):
+        if db.query(PostTarget).filter(PostTarget.id == target_id, PostTarget.status == from_status).update(
+                {"status": "cancelled"}, synchronize_session=False):
+            db.commit()
+            rollup(db, post)
+        return
     media, problem = (None, None), ""
     if from_status != "processing":     # the platform has the file by then; it may be gone here
         try:
-            media = await _media(db, post)
-            if media == "wait":
-                return                                  # not claimed: next tick looks again
+            media = await prepare_media(db, post)
+            if media == "wait":     # not claimed; moved back so it does not hold the head of the queue
+                db.query(PostTarget).filter(PostTarget.id == target_id, PostTarget.status == from_status,
+                                            PostTarget.next_attempt_at <= now).update(
+                    {"next_attempt_at": now + MEDIA_RECHECK}, synchronize_session=False)
+                db.commit()
+                return
             problem = " ".join(PLATFORMS[target.platform].validate(     # AI media was not there to check at save time
                 text=post.content, link_url=post.link_url, image=media[0], video=media[1],
                 options=json.loads(target.options_json or "{}")))

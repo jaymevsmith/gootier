@@ -31,6 +31,7 @@ def refusal(resp: httpx.Response, label: str) -> Result:
 
 class Facebook:
     label = "Facebook"
+    poll_publishes = False
 
     def validate(self, *, text, link_url, image, video, options) -> list[str]:
         return []
@@ -60,6 +61,7 @@ class Facebook:
 
 class Instagram:
     label = "Instagram"
+    poll_publishes = True
 
     def validate(self, *, text, link_url, image, video, options) -> list[str]:
         problems, caption = [], self._caption(text, link_url)
