@@ -3,24 +3,29 @@ import re
 from datetime import date, datetime, timedelta
 
 import httpx
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
-from auth import get_current_user_optional
+from auth import COOKIE_NAME, get_current_user_optional
 from database import get_db
 from display import connect_ai_config, install_filters
 from models import EmailBlast, MediaJob, SocialConnection, SocialPost, User
+from services.account_deletion import delete_account
+from services.csrf import get_or_create_token, verify_csrf
 from services.env_config import get_env
 from services.flash import set_flash
+from services.next_page import sign_in_first
 
 router = APIRouter()
 templates = install_filters(Jinja2Templates(directory="templates"))
 
 # Bump this string whenever the privacy or terms copy materially changes — it
 # renders on both pages and signals to users that the policy was revised.
-_LEGAL_LAST_UPDATED = "June 10, 2026"
+_LEGAL_LAST_UPDATED = "December 24, 2026"
+# The registered business name, exactly as on the documents given to Meta and Google.
+_OPERATOR = "Biztek.io"
 
 
 def _ctx(user: User, **extra) -> dict:
@@ -28,8 +33,38 @@ def _ctx(user: User, **extra) -> dict:
 
 
 @router.get("/")
-async def root(user: User = Depends(get_current_user_optional)):
-    return RedirectResponse(url="/dashboard" if user else "/login", status_code=303)
+async def root(request: Request, user: User = Depends(get_current_user_optional)):
+    """The public homepage. App reviewers need a real page here, not a sign-in form."""
+    if user:
+        return RedirectResponse(url="/dashboard", status_code=303)
+    return templates.TemplateResponse(request, "home.html", {"user": None})
+
+
+@router.get("/data-deletion", include_in_schema=False)
+async def data_deletion_page(request: Request, user: User = Depends(get_current_user_optional)):
+    return templates.TemplateResponse(request, "data_deletion.html", {"user": user})
+
+
+@router.post("/profile/delete", include_in_schema=False)
+async def delete_my_account(
+    confirm: str = Form(""),
+    user: User = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+    _csrf: None = Depends(verify_csrf),
+):
+    if not user:                        # the session ran out while the page was open
+        return RedirectResponse(url="/login", status_code=303)
+    back = RedirectResponse(url="/profile?tab=delete", status_code=303)
+    if confirm.strip() != "DELETE":
+        set_flash(back, "error", "Type DELETE to confirm. Nothing was deleted.")
+        return back
+    if user.has_role("admin"):
+        set_flash(back, "error", "Administrator accounts cannot be deleted here.")
+        return back
+    delete_account(db, user)
+    response = RedirectResponse(url="/", status_code=303)
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return response
 
 
 @router.get("/sw.js", include_in_schema=False)
@@ -59,13 +94,14 @@ async def privacy_page(
     user: User = Depends(get_current_user_optional),
 ):
     """Public privacy policy.  Required by every social OAuth provider's
-    app-review process — Facebook, Instagram, X, LinkedIn, TikTok, and
+    app-review process — Facebook, Instagram, LinkedIn, TikTok, and
     YouTube all ask for a privacy URL.  Intentionally unauthenticated, but
     we still pass `user` so the public layout can swap Sign in → Dashboard
     when a logged-in user happens to land here."""
     return templates.TemplateResponse(request, "privacy.html", {
         "user": user,
         "updated_date": _LEGAL_LAST_UPDATED,
+        "operator": _OPERATOR,
     })
 
 
@@ -78,6 +114,7 @@ async def terms_page(
     return templates.TemplateResponse(request, "terms.html", {
         "user": user,
         "updated_date": _LEGAL_LAST_UPDATED,
+        "operator": _OPERATOR,
     })
 
 
@@ -98,7 +135,7 @@ async def dashboard(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     connections = db.query(SocialConnection).filter(
         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
     ).count()
@@ -149,7 +186,7 @@ async def connections_page(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     items = db.query(SocialConnection).filter(
         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
     ).all()
@@ -174,7 +211,7 @@ async def compose_page(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     items = db.query(SocialConnection).filter(
         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
     ).all()
@@ -184,7 +221,7 @@ async def compose_page(
 @router.get("/ai-builder")
 async def ai_builder_page(request: Request, user: User = Depends(get_current_user_optional)):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     return templates.TemplateResponse(request, "ai_builder.html", _ctx(user))
 
 
@@ -195,7 +232,7 @@ async def scheduled_page(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     posts = db.query(SocialPost).filter(
         SocialPost.user_id == user.id, SocialPost.status == "pending",
     ).order_by(SocialPost.scheduled_at.asc()).all()
@@ -240,7 +277,7 @@ async def studio_page(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     from models import MediaJob
     from services.media import tts_catalog
     from services.token_wallet import balance_tokens_or_none, to_display
@@ -268,7 +305,7 @@ async def blasts_page(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     history = db.query(EmailBlast).filter(
         EmailBlast.user_id == user.id,
     ).order_by(EmailBlast.created_at.desc()).limit(50).all()
@@ -282,12 +319,12 @@ async def profile_page(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     connections_count = db.query(SocialConnection).filter(
         SocialConnection.user_id == user.id, SocialConnection.is_active == True,  # noqa: E712
     ).count()
     return templates.TemplateResponse(request, "profile.html", _ctx(
-        user, connections_count=connections_count,
+        user, connections_count=connections_count, csrf_token=get_or_create_token(request),
     ))
 
 
@@ -308,7 +345,7 @@ async def calendar_page(
     db: Session = Depends(get_db),
 ):
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
 
     today = datetime.utcnow().date()
     anchor = today.replace(day=1)
@@ -410,12 +447,12 @@ async def _post_handoff(url: str, key: str, body: dict) -> tuple[int, dict]:
 
 
 @router.get("/connect-ai")
-async def connect_ai(user: User = Depends(get_current_user_optional)):
+async def connect_ai(request: Request, user: User = Depends(get_current_user_optional)):
     """Hand the signed-in Gootier user to the Gootier MCP's /connect page
     (spec: Biztek-MCP-Server docs/superpowers/specs/
     2026-12-19-gootier-tools-in-mcp-server-design.md, Piece 2)."""
     if not user:
-        return RedirectResponse(url="/login", status_code=303)
+        return sign_in_first(request)
     base, key = connect_ai_config()
     back = RedirectResponse(url="/profile", status_code=303)
     if not base or not key:

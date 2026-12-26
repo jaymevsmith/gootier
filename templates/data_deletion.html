@@ -1,0 +1,40 @@
+{% extends "public_base.html" %}
+{% block title %}Delete your data &middot; Gootier{% endblock %}
+
+{% block page_header %}
+<div class="page-header-row"><div>
+  <div class="eyebrow">Privacy</div>
+  <h1>Delete your data</h1>
+  <p class="lede">You can remove one social account, or everything Gootier holds about you.</p>
+</div></div>
+{% endblock %}
+
+{% block content %}
+<div class="card-x"><div class="card-x-body legal-prose">
+  <h2>Remove one social account</h2>
+  <ol>
+    <li>Sign in and open <a href="/connections">Connections</a>.</li>
+    <li>Choose Disconnect next to the account.</li>
+  </ol>
+  <p>Gootier deletes its access to that account straight away. Posts already published stay on the platform; delete those there.</p>
+
+  <h2>Delete your Gootier account</h2>
+  <ol>
+    <li>Sign in and open <a href="/profile">Profile</a>.</li>
+    <li>Choose Delete my account, type DELETE, and confirm.</li>
+  </ol>
+  <p>This removes your profile, connected accounts, posts, uploads and drafts straight away. It cannot be undone.
+  Files made with, or added to, the AI media tools may remain on that provider's servers.</p>
+
+  <h2>If you cannot sign in</h2>
+  <p>Email <a href="mailto:support@biztek.io">support@biztek.io</a> from the address on your account and ask for deletion. We finish within 30 days.</p>
+
+  <h2>Remove Gootier on the platform itself</h2>
+  <ul>
+    <li>Facebook and Instagram: Settings, then Apps and websites.</li>
+    <li>YouTube: <a href="https://security.google.com/settings/security/permissions" rel="noopener">Google security settings</a>.</li>
+    <li>LinkedIn: Settings, then Data privacy, then Permitted services.</li>
+    <li>TikTok: Settings and privacy, then Security, then Manage app permissions.</li>
+  </ul>
+</div></div>
+{% endblock %}

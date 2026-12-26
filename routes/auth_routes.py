@@ -21,6 +21,7 @@ from services.email_utils import send_email_verification, send_password_reset
 from services.env_config import get_env
 from services.flash import set_flash
 from services.handoff import hash_token
+from services.next_page import signed_in_redirect
 
 logger = logging.getLogger("gootier.auth")
 
@@ -83,7 +84,7 @@ async def login_submit(
         )
 
     token = create_access_token(user.id)
-    response = RedirectResponse(url="/dashboard", status_code=303)
+    response = signed_in_redirect(request)
     set_session_cookie(response, token)
     set_flash(response, "success", f"Welcome back, {user.nickname or user.username}!")
     log_action(db, user, "LOGIN", "User", str(user.id), detail="Login success")
@@ -95,7 +96,7 @@ async def login_submit(
 # Backoffice, never an emailed link a scanner/prefetcher could hit, so
 # that pattern's justification doesn't apply here.
 @router.get("/sso/consume")
-def sso_consume(token: str = "", db: Session = Depends(get_db)):
+def sso_consume(request: Request, token: str = "", db: Session = Depends(get_db)):
     if not token:
         return RedirectResponse(url="/login?error=sso", status_code=303)
 
@@ -120,7 +121,7 @@ def sso_consume(token: str = "", db: Session = Depends(get_db)):
         return RedirectResponse(url="/login?error=sso", status_code=303)
 
     session_token = create_access_token(user.id)
-    response = RedirectResponse(url="/dashboard", status_code=303)
+    response = signed_in_redirect(request)
     response.headers["Cache-Control"] = "no-store"
     set_session_cookie(response, session_token)
     set_flash(response, "success", f"Welcome, {user.nickname or user.username}!")
@@ -225,7 +226,7 @@ async def signup_submit(
         pass  # welcome email is best-effort — never block signup on it
 
     token = create_access_token(user_id)
-    response = RedirectResponse(url="/dashboard", status_code=303)
+    response = signed_in_redirect(request)
     set_session_cookie(response, token)
     set_flash(response, "success", "Welcome to Gootier! Check your email to verify your address.")
     return response

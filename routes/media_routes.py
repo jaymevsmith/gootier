@@ -818,13 +818,6 @@ async def compose_ai_plan(
 
     usage = result.pop("_usage")
     plan = result
-    debit_after_success(
-        db, user, model_key=DEFAULT_MODEL_RATE_KEY,
-        request_id=f"gootier-aiplan-{py_secrets.token_urlsafe(12)}",
-        input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
-        summary="AI video plan",
-    )
-
     # 3) Sanitize the plan against the same allowlists the compose endpoint uses.
     #
     # Index-mapping rule: we try to honour the AI's `clip_index` / `between`
@@ -906,6 +899,14 @@ async def compose_ai_plan(
     music_prompt = (plan.get("music_prompt") or "").strip() if payload.want_music else ""
     if music_prompt and len(music_prompt) > 800:
         music_prompt = music_prompt[:800]
+
+    # Charge last: a plan that cannot be used is an error, and costs the customer nothing.
+    debit_after_success(
+        db, user, model_key=DEFAULT_MODEL_RATE_KEY,
+        request_id=f"gootier-aiplan-{py_secrets.token_urlsafe(12)}",
+        input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
+        summary="AI video plan",
+    )
 
     log_action(db, user, "CREATE", "AIComposePlan", "-",
                detail=f"clips={n} music={'yes' if music_prompt else 'no'} "
