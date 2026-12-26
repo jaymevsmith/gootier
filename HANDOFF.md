@@ -1540,3 +1540,12 @@ verification; nothing has been submitted for review.
 - Trap: the `/oauth/*/callback` hits at 2026-12-26 08:43 UTC reached all four Google return addresses
   within a second, signed out, around when the addresses were saved in Google. They look automated, not a
   customer attempt.
+
+### YouTube: cause found (2026-12-26, supersedes "cause unknown" above)
+
+The user's attempt at 09:05 UTC passed Google's sign-in, then the channel lookup answered
+`403 PERMISSION_DENIED`. **YouTube Data API v3 is not enabled** in Google Cloud project `gootier-oauth`
+(its library page still offers "Enable"). Enabling it accepts Google's terms for that API, so it waits
+for the user's yes; then retry the connection. Gootier reports this case as "YouTube did not answer
+properly... try again in a few minutes", which is misleading for a setup fault, and the message is gone
+after one page load.
