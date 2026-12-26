@@ -1487,3 +1487,19 @@ Two rows in the production `env_configs` table (what `/admin/env` edits) were ch
 - Storage for PR 26 will be in the Biztek.io AWS account (022392387385), not 442847318070. Planned bucket: `gootier-media-022392387385-us-east-1-an`, versioning off, unfinished multipart uploads cleared after 1 day. Not approved or created yet.
 
 **Trap:** clear a saved setting by emptying its value, never by deleting the row: startup re-seeds a missing row from the environment.
+
+## Public pages live (2026-12-25)
+
+PR 25 merged as `38656da` after the owner's yes; Railway deployment `b7b7f549-20f8-4701-8241-cc3954fb4adb`. The merged code is identical to the tested commit `2def9ff` (378 tests, run locally). No database changes. Roll back by reverting the merge; a push to `main` deploys.
+
+**Checked live:** `/`, `/privacy`, `/terms`, `/data-deletion`, `/login`, `/signup`, `/forgot-password` answer 200; `/dashboard`, `/profile`, `/connections` send signed-out visitors to `/login`; deleting an account without a session is refused (403); old-host callbacks still forward; homepage viewed at desktop and phone width; no errors in the logs.
+**Not checked live:** deleting a real account, and the pages in dark theme.
+
+**Google app** (project `gootier-oauth`, number 358068567167, reachable from the jhomeautomation Google account)
+- Publishing status is Testing: only listed testers can connect YouTube. Testers: `jhomeautomation@gmail.com`, `biztekdotio@gmail.com` (added 2026-12-25). Connections end after 7 days in Testing.
+- The app name is already "gootier". Google's screen shows "jhomeautomation.com" because the branding is unverified and the return addresses are on that domain.
+- Before review: move the callbacks to `gootier.biztek.io` and add `biztek.io` as an authorized domain; fill in the homepage, privacy and terms links (all blank); list the YouTube scopes (none listed); add a logo; replace the Gmail support address. Uploads also need YouTube's own API audit, or videos stay private.
+
+**Next:** PR 26 (`9d9d7e7`, 535 tests) still targets `feat/public-pages`: change its base to `main` before merging. It waits for the storage bucket and the owner's yes.
+
+**Trap:** the manifest is at `/static/manifest.webmanifest`; `/manifest.webmanifest` is a 404 and always was. The desktop app's built-in browser fails to register `/sw.js`; check the service worker in real Chrome.
