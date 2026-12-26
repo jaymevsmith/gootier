@@ -28,7 +28,10 @@ from services import connections, meta_graph
 from services.account_reclaim import reclaim
 from services.env_config import get_env
 from services.flash import set_flash
-from services.friendly_connect import ConnectProblem, describe, friendly, reason_for_error
+from services.friendly_connect import (
+    ConnectProblem, describe, friendly, reason_for_error, refused_reason,
+)
+from services.provider_faults import SETUP_MESSAGE
 from services.next_page import signed_in_redirect
 
 router = APIRouter(prefix="/oauth")
@@ -84,7 +87,7 @@ def _check_callback(platform: str, user: Optional[User], code: str, state: str, 
     """Every connect callback starts here."""
     user = _connect_user(user)
     if error:
-        raise ConnectProblem(reason_for_error(error))
+        raise ConnectProblem(reason_for_error(error, platform))
     if not code or not _state_ok(state, platform, user.id):
         raise ConnectProblem("expired")
 
@@ -353,6 +356,8 @@ async def tiktok_callback(
             "client_key": _tt_client_key(), "client_secret": _tt_client_secret()})
         token_resp.raise_for_status()
         token = token_resp.json()                       # errors can arrive with HTTP 200: no open_id then
+        if isinstance(token, dict) and not token.get("open_id") and (reason := refused_reason("tiktok", token_resp)):
+            raise ConnectProblem(reason)
         scopes = set(token.get("scope", "").split(","))
         if token["open_id"] and not scopes & {"video.upload", "video.publish"}:
             raise ConnectProblem("missing_permission")
@@ -417,7 +422,8 @@ def _sign_in_page(handler):
             return await handler(*args, **kwargs)
         except Exception as exc:
             logger.error("google sign-in failed: %s", describe(exc))
-            return _google_auth_fail(kwargs["request"], _GOOGLE_AGAIN)
+            ours = isinstance(exc, httpx.HTTPStatusError) and refused_reason("google", exc.response) == "setup"
+            return _google_auth_fail(kwargs["request"], SETUP_MESSAGE if ours else _GOOGLE_AGAIN)
     return inner
 
 

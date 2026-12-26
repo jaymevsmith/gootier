@@ -9,9 +9,10 @@ from typing import Iterable, Optional
 import httpx
 from sqlalchemy.orm import Session
 
-from models import SocialConnection, SocialPost, User
+from models import PostTarget, SocialConnection, SocialPost, User
 from services.email_utils import send_blast_email
 from services.env_config import get_env
+from services.provider_faults import classify
 from services.secrets import pinned_key
 
 logger = logging.getLogger("gootier.connections")
@@ -33,6 +34,10 @@ class ReconnectNeeded(Exception):
 class RenewalFailed(httpx.HTTPError):
     """Busy provider, unreadable answer or our own app settings: try again later.
     The customer's connection is fine and stays as it is."""
+
+    def __init__(self, message: str, setup_code: str = ""):
+        super().__init__(message)
+        self.setup_code = setup_code        # set when our own settings are the reason
 
 
 def upsert(db: Session, user: User, *, platform: str, external_id: str, name: str, access_token: str,
@@ -78,6 +83,8 @@ def _forget_youtube(db: Session, conn: SocialConnection) -> None:
     """The privacy page promises that stored YouTube data goes after a disconnect:
     the channel's name and ID, and the video IDs and links of what was published."""
     conn.account_name, conn.page_id = "YouTube channel", None
+    db.query(PostTarget).filter(PostTarget.connection_id == conn.id).update(
+        {"external_id": None, "url": None, "provider_ref": None})
     for post in db.query(SocialPost).filter(SocialPost.user_id == conn.user_id,
                                             SocialPost.publish_results.isnot(None)):
         results = json.loads(post.publish_results)
@@ -197,7 +204,8 @@ async def _renew(bind, conn_id: int) -> str:
             if resp.status_code != 200 or not body.get("access_token"):
                 logger.warning("refresh failed for connection %s: status %s %.40r",
                                conn.id, resp.status_code, body.get("error"))
-                raise RenewalFailed(f"status {resp.status_code}")
+                kind, code = classify(resp, conn.platform)
+                raise RenewalFailed(f"status {resp.status_code}", code if kind == "setup" else "")
             conn.access_token = body["access_token"]
             conn.expires_at = now + timedelta(seconds=int(body.get("expires_in") or 3600))
             if body.get("refresh_token"):

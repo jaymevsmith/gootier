@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, inspect, text,
+    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, inspect, text,
 )
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import relationship
@@ -275,6 +275,31 @@ class MediaUploadLink(Base):
     media_file_id = Column(Integer, ForeignKey("media_files.id"), nullable=True)
 
 
+class PostTarget(Base):
+    """One post on one channel: the unit that is claimed, sent and reported."""
+    __tablename__ = "post_targets"
+    __table_args__ = (UniqueConstraint("post_id", "connection_id", name="uq_post_target"),)
+
+    id = Column(Integer, primary_key=True)
+    post_id = Column(Integer, ForeignKey("social_posts.id"), nullable=False, index=True)
+    connection_id = Column(Integer, ForeignKey("social_connections.id"), nullable=False, index=True)
+    platform = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="queued", index=True)
+    options_json = Column(Text, nullable=True)     # title, privacy, disclosure choices
+    approved_at = Column(DateTime, nullable=True)  # TikTok Direct Post only
+    next_attempt_at = Column(DateTime, nullable=False, index=True)
+    claimed_at = Column(DateTime, nullable=True)
+    processing_since = Column(DateTime, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    provider_ref = Column(String, nullable=True)   # container id, publish id, video urn
+    external_id = Column(String, nullable=True)
+    url = Column(String, nullable=True)
+    error_code = Column(String, nullable=True)
+    message = Column(Text, nullable=True)          # customer-safe sentence
+    published_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class DataDeletionRequest(Base):
     __tablename__ = "data_deletion_requests"
 
@@ -384,6 +409,8 @@ KNOWN_ENV_KEYS = [
 
     ("META_LOGIN_CONFIG_ID",   "social",  False, False, "Facebook Login for Business configuration ID. When set, it replaces the permission list in the sign-in link."),
     ("TIKTOK_SCOPES",          "social",  False, False, "TikTok permissions to ask for. Default user.info.basic,video.upload. Add video.publish only after TikTok approves it."),
+    ("OPEN_PLATFORMS",         "social",  False, False, "Platforms customers may connect, comma separated: facebook,instagram,linkedin,youtube,tiktok. Default linkedin. The rest say Coming soon; administrators can always connect."),
+    ("TIKTOK_POST_MODE",       "social",  False, False, "inbox (default) sends a draft to the customer's TikTok inbox. direct posts it after the customer approves; only after TikTok's audit."),
     ("MEDIA_BUCKET",           "core",    False, False, "Private S3 bucket for customers' pictures and videos."),
     ("MEDIA_BUCKET_REGION",    "core",    False, False, "Region of MEDIA_BUCKET. Default us-east-1."),
 
