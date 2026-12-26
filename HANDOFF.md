@@ -1556,3 +1556,16 @@ console shows "API Enabled". The connection itself is not proven yet: the user s
 **YouTube connected, 2026-12-26 09:10 UTC:** connection id 5, channel "Biztek Dot IO", user 9, with a
 refresh token saved. The app is in Google's Testing mode, so this connection ends after 7 days. No
 video upload has been tried.
+
+## Scheduled posts are sent twice: proven live (2026-12-26)
+
+Test with the user's yes: post 3 (LinkedIn connection 4), scheduled for 09:42 UTC through `gootier_schedule_post`.
+It ran on time, but **both gunicorn workers sent it** (each runs `scheduler_loop`; `_process_due_posts` reads
+due rows without claiming them; this is spec item N2). LinkedIn accepted one,
+`urn:li:share:7542525141369454592`, and refused the other as `DUPLICATE_POST`. The refusal was saved last, so
+Gootier shows the post as `failed` although it went out.
+
+- **Until the publishing release is live, do not schedule posts.** A platform with no duplicate check, such as
+  YouTube, could publish twice. Posting right away is one send.
+- `_process_due_blasts` has the same flaw, so a scheduled email could go out, and be charged, twice. No email
+  blast has ever been created in production, and no post is waiting. Added to PR 4's scope.
