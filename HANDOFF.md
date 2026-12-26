@@ -1526,3 +1526,17 @@ the old addresses from Google.
 days); no logo; support email is `jhomeautomation@gmail.com`; YouTube scopes are not listed under Data
 Access; ownership of `biztek.io` in Google Search Console was not checked and is needed for
 verification; nothing has been submitted for review.
+
+## LinkedIn test post published (2026-12-26)
+
+- The user reconnected LinkedIn on 2026-12-26 00:17 UTC (connection id 4, user 9). With the user's yes,
+  one text post went out through the Backoffice MCP Server tool `gootier_schedule_post`:
+  Gootier post id 2, status `published`, LinkedIn id `urn:li:share:7542516122831613952`. This proves
+  customer connection -> MCP tool -> live LinkedIn text post. It was sent straight away: **a post
+  scheduled for later, links, images and video are not proven live yet.**
+- This clears the LinkedIn gate for the Phase 4 publishing build.
+- **YouTube is not connected.** The user reported it connected, but no `youtube` row exists in
+  `social_connections` for any user and `action_logs` has no entry for one. Cause unknown; waiting on a retry.
+- Trap: the `/oauth/*/callback` hits at 2026-12-26 08:43 UTC reached all four Google return addresses
+  within a second, signed out, around when the addresses were saved in Google. They look automated, not a
+  customer attempt.
