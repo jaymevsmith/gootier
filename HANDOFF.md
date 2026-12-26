@@ -1549,3 +1549,6 @@ The user's attempt at 09:05 UTC passed Google's sign-in, then the channel lookup
 for the user's yes; then retry the connection. Gootier reports this case as "YouTube did not answer
 properly... try again in a few minutes", which is misleading for a setup fault, and the message is gone
 after one page load.
+
+**Update, 2026-12-26:** YouTube Data API v3 is now enabled in `gootier-oauth`, with the user's yes. The
+console shows "API Enabled". The connection itself is not proven yet: the user still has to retry it.
