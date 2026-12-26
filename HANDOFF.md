@@ -1487,3 +1487,15 @@ Two rows in the production `env_configs` table (what `/admin/env` edits) were ch
 - Storage for PR 26 will be in the Biztek.io AWS account (022392387385), not 442847318070. Planned bucket: `gootier-media-022392387385-us-east-1-an`, versioning off, unfinished multipart uploads cleared after 1 day. Not approved or created yet.
 
 **Trap:** clear a saved setting by emptying its value, never by deleting the row: startup re-seeds a missing row from the environment.
+
+## Motion direction in the campaign writer, the video planner and video prompts (2026-12-25)
+
+The user approved the design (Biztek.io repo, `docs/superpowers/specs/2026-12-25-motion-skill-in-every-ai-design.md`, step 2) and the release. Branch `feat/motion-guidance`.
+
+- `services/motion_guidance.py` holds the shared texts (copies of `motion-line.txt` and `motion-planner.md` in the MCP Server's `app-demos` skill, held by sha256 tests;
+  change the master first).
+- Video planner: the story guide (decide the ending first, 3 to 5 beats, hold the result). Campaign writer: a short version for one 5 second clip, plus "emails show the
+  finished result as a still picture". Sent video prompts: the customer's words first, then one line; left out past 2,500 characters or when already there.
+- 2,500 is the published prompt limit of the two Kling models; the two Veo models allow 20,000 (checked 2026-12-25).
+- No schema, token limit or setting change. No off switch; rollback is a revert.
+- Checked on the Mac after merging `main`: 389 passed. **Not checked:** a real campaign or clip (they cost money).
